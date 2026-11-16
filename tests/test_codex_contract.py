@@ -383,6 +383,121 @@ async def test_unsupported_or_ambiguous_auth_route_fails_before_spawn(
     assert not calls
 
 
+OPENAI_SIGN_IN_PROVENANCE = {
+    "issuer": "https://auth.openai.com",
+    "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+}
+
+
+def _chatgpt_sign_in(root, extra=None, drop=()):
+    tokens = {
+        name: f"synthetic-{name}"
+        for name in ("id_token", "access_token", "refresh_token", "account_id")
+    }
+    tokens.update(extra or {})
+    for name in drop:
+        del tokens[name]
+    auth = root / "auth.json"
+    auth.write_text(json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": tokens}))
+    return auth
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"oauth_provenance": OPENAI_SIGN_IN_PROVENANCE},
+        {"login_owner_id": "synthetic-owner"},
+        {"oauth_provenance": OPENAI_SIGN_IN_PROVENANCE, "login_owner_id": "synthetic-owner"},
+    ],
+    ids=["legacy", "provenance", "owner", "both"],
+)
+async def test_chatgpt_sign_in_saved_by_newer_codex_still_seats(isolated_env, monkeypatch, extra):
+    """Codex 0.169 (as bundled with the ChatGPT IDE extension) saves two more token fields."""
+    monkeypatch.delenv("CODEX_API_KEY")
+    root = isolated_env / ".codex"
+    root.mkdir()
+    auth = _chatgpt_sign_in(root, extra)
+    before = auth.read_bytes()
+    calls = stub_cli(monkeypatch, version="0.160.1")
+    response = await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
+    assert response.raw["auth_category"] == "chatgpt"
+    assert any("exec" in call["args"] for call in calls)
+    assert auth.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra,message",
+    [
+        ({"synthetic_future_field": "x"}, "token shape"),
+        (
+            {"oauth_provenance": {"issuer": "https://untrusted.invalid", "client_id": "unknown"}},
+            "provenance",
+        ),
+        ({"oauth_provenance": {**OPENAI_SIGN_IN_PROVENANCE, "client_id": "unknown"}}, "provenance"),
+        (
+            {"oauth_provenance": {**OPENAI_SIGN_IN_PROVENANCE, "issuer": "https://x.invalid"}},
+            "provenance",
+        ),
+        ({"oauth_provenance": {"issuer": "https://auth.openai.com"}}, "provenance"),
+        ({"oauth_provenance": {**OPENAI_SIGN_IN_PROVENANCE, "extra": "x"}}, "provenance"),
+        ({"oauth_provenance": "https://auth.openai.com"}, "provenance"),
+        ({"oauth_provenance": None}, "provenance"),
+        ({"login_owner_id": ""}, "login owner"),
+        ({"login_owner_id": 7}, "login owner"),
+        ({"login_owner_id": None}, "login owner"),
+        ({"oauth_provenance": None, "login_owner_id": None}, "provenance"),
+    ],
+    ids=[
+        "unknown-field",
+        "foreign-authority",
+        "foreign-client",
+        "foreign-issuer",
+        "narrowed-provenance",
+        "widened-provenance",
+        "provenance-not-object",
+        "null-provenance",
+        "empty-owner",
+        "non-string-owner",
+        "null-owner",
+        "both-null",
+    ],
+)
+async def test_chatgpt_sign_in_with_unknown_field_or_authority_fails_before_spawn(
+    isolated_env, monkeypatch, extra, message
+):
+    monkeypatch.delenv("CODEX_API_KEY")
+    root = isolated_env / ".codex"
+    root.mkdir()
+    _chatgpt_sign_in(root, extra)
+    calls = stub_cli(monkeypatch)
+    with pytest.raises(ValueError, match=message):
+        await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
+    assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["missing", "empty", "null"])
+@pytest.mark.parametrize("field", ["id_token", "access_token", "refresh_token", "account_id"])
+async def test_chatgpt_sign_in_required_token_fault_fails_beside_new_fields(
+    isolated_env, monkeypatch, field, fault
+):
+    """Admitting the two new fields must not loosen any check on the four required ones."""
+    monkeypatch.delenv("CODEX_API_KEY")
+    root = isolated_env / ".codex"
+    root.mkdir()
+    extra = {"oauth_provenance": OPENAI_SIGN_IN_PROVENANCE, "login_owner_id": "synthetic-owner"}
+    if fault != "missing":
+        extra[field] = "" if fault == "empty" else None
+    _chatgpt_sign_in(root, extra, drop=(field,) if fault == "missing" else ())
+    calls = stub_cli(monkeypatch)
+    with pytest.raises(ValueError, match="token shape"):
+        await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
+    assert not calls
+
+
 @pytest.mark.asyncio
 async def test_openai_key_alone_does_not_become_codex_auth(isolated_env, monkeypatch):
     monkeypatch.delenv("CODEX_API_KEY")

@@ -825,10 +825,25 @@ class CodexCLIProvider(ProviderAdapter):
                 and data.get("auth_mode") in (None, "chatgpt")
             ):
                 fields = {"id_token", "access_token", "refresh_token", "account_id"}
-                if set(tokens) != fields or not all(
-                    isinstance(tokens[x], str) and tokens[x] for x in fields
+                # A newer Codex sharing this file (0.169, as bundled with the ChatGPT IDE
+                # extension) also saves these two; 0.160.1 ignores them. Admit exactly them,
+                # the refresh authority pinned to OpenAI's own: upstream 0.9.0's rule, except
+                # that a field present as null is refused instead of read as absent.
+                if (
+                    not fields <= set(tokens)
+                    or set(tokens) - fields - {"oauth_provenance", "login_owner_id"}
+                    or not all(isinstance(tokens[x], str) and tokens[x] for x in fields)
                 ):
                     raise ValueError("Codex unsupported ChatGPT auth token shape")
+                if "oauth_provenance" in tokens and tokens["oauth_provenance"] != {
+                    "issuer": "https://auth.openai.com",
+                    "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+                }:
+                    raise ValueError("Codex unsupported ChatGPT auth provenance")
+                if "login_owner_id" in tokens and not (
+                    isinstance(tokens["login_owner_id"], str) and tokens["login_owner_id"]
+                ):
+                    raise ValueError("Codex unsupported ChatGPT login owner")
                 category = "chatgpt"
                 account = tokens["account_id"]
             else:
