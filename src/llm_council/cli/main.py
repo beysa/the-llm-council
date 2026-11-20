@@ -2435,6 +2435,21 @@ defaults:
                 raise typer.Exit(1)
 
             console.print("[green]Configuration is valid.[/green]")
+
+            # A key under 'defaults' that nothing reads is accepted and has no effect, so
+            # name it. The read keys are the config_defaults.get(...) calls in this module.
+            read_defaults = {
+                "providers",
+                "timeout",
+                "max_retries",
+                "enable_degradation",
+                "output_format",
+            }
+            for key in config_data.get("defaults", {}):
+                if key not in read_defaults:
+                    # Text, not markup: the key is the user's own text.
+                    line = f"defaults.{key}: not read by this version"
+                    console.print(Text(line, style="yellow"))
         except yaml.YAMLError as e:
             console.print(f"[red]Error:[/red] Invalid YAML: {e}")
             raise typer.Exit(1)
