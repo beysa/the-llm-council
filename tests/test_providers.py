@@ -64,7 +64,19 @@ def isolated_codex_unit_runtime(request, tmp_path, monkeypatch):
     if "codex" not in request.node.nodeid.lower():
         return
     # These tests mock native processes; version/channel proof lives in test_codex_contract.
-    monkeypatch.setattr(os, "environ", {"PATH": os.environ["PATH"], "HOME": str(tmp_path)})
+    home = str(tmp_path)
+    drive, tail = os.path.splitdrive(home)
+    monkeypatch.setattr(
+        os,
+        "environ",
+        {
+            "PATH": os.environ["PATH"],
+            "HOME": home,
+            "USERPROFILE": home,
+            "HOMEDRIVE": drive,
+            "HOMEPATH": tail or os.sep,
+        },
+    )
     monkeypatch.setenv("CODEX_API_KEY", "dummy-unit-codex-key")
     monkeypatch.setattr(CodexCLIProvider, "_verify_native_contract", AsyncMock())
     monkeypatch.setattr(
