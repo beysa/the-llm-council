@@ -80,9 +80,10 @@ Codex's allowlist is unchanged: **0.149.1, 0.153.3 and 0.160.1**. Unknown Codex
 versions still fail explicitly. Report the chosen path/version from diagnostics,
 not an assumed shell binary; do not edit package constants to bypass a check.
 See the invocation contract for native versus synthetic verification boundaries.
-The Codex default remains `gpt-5.4`, which is absent from the tested 0.160.1
-catalog. That version requires an explicit supported model through `--models`
-or provider configuration; contained native checks used `gpt-6.1-sol`. Exact
+The Codex default is `gpt-6.1-sol`, which the tested 0.160.1 catalog lists and
+the contained native checks used. A Codex version whose bundled catalog lacks
+the selected model fails explicitly: select a supported one through `--models`
+or provider configuration. Exact
 0.160.1 tool controls preserve authentication, selected model and reasoning effort.
 This is not support for every model or future CLI release.
 
@@ -215,12 +216,12 @@ export OPENROUTER_API_KEY="your-key"
 # Run a council task (v0.7.x syntax with modes)
 council run drafter --mode impl "Build a login page with OAuth"
 
-# Multi-model council (Claude + GPT-5 + Gemini debating)
+# Multi-model council (Claude + GPT-6 + Gemini debating)
 council run drafter --mode arch "Design a caching layer" \
-  --models "anthropic/claude-opus-4-6,openai/gpt-5.4,google/gemini-3.1-pro-preview"
+  --models "anthropic/claude-opus-5.5,openai/gpt-6.1-sol,google/gemini-3.1-pro-preview"
 
 # Or set via environment variable
-export COUNCIL_MODELS="anthropic/claude-opus-4-6,openai/gpt-5.4,google/gemini-3.1-pro-preview"
+export COUNCIL_MODELS="anthropic/claude-opus-5.5,openai/gpt-6.1-sol,google/gemini-3.1-pro-preview"
 council run drafter "Build a login page"
 
 # OpenRouter model IDs keep vendor namespaces like google/... .
@@ -478,21 +479,21 @@ export ANTHROPIC_MODEL="claude-opus-4-6@20260301"  # model with version
 # export GOOGLE_APPLICATION_CREDENTIALS="/path/to/sa.json"
 
 # Multi-model council: comma-separated OpenRouter model IDs
-export COUNCIL_MODELS="anthropic/claude-opus-4-6,openai/gpt-5.4,google/gemini-3.1-pro-preview"
+export COUNCIL_MODELS="anthropic/claude-opus-5.5,openai/gpt-6.1-sol,google/gemini-3.1-pro-preview"
 
 # Per-provider model override (v0.7.0+)
 export OPENAI_MODEL="gpt-5.4"               # Override OpenAI default
 export ANTHROPIC_MODEL="claude-opus-4-6"     # Override Anthropic default
 export GEMINI_MODEL="gemini-3.1-pro-preview" # Override Gemini API default
-export OPENROUTER_MODEL="anthropic/claude-opus-4-6"  # Override OpenRouter default
+export OPENROUTER_MODEL="anthropic/claude-opus-5.5"  # Override OpenRouter default
 
 # Model pack overrides for specific task types
-export COUNCIL_MODEL_FAST="anthropic/claude-haiku-4-5"        # Quick tasks
-export COUNCIL_MODEL_REASONING="anthropic/claude-opus-4-6"    # Deep analysis
-export COUNCIL_MODEL_CODE="openai/gpt-5.4"                   # Code generation
-export COUNCIL_MODEL_CRITIC="anthropic/claude-sonnet-4-6"     # Adversarial critique
+export COUNCIL_MODEL_FAST="anthropic/claude-haiku-4.5"        # Quick tasks
+export COUNCIL_MODEL_REASONING="anthropic/claude-opus-5.5"    # Deep analysis
+export COUNCIL_MODEL_CODE="openai/gpt-6.1-sol"                # Code generation
+export COUNCIL_MODEL_CRITIC="anthropic/claude-sonnet-5.5"     # Adversarial critique
 export COUNCIL_MODEL_GROUNDED="google/gemini-3.1-pro-preview" # Research tasks
-export COUNCIL_MODEL_CODE_COMPLEX="anthropic/claude-opus-4-6" # Complex refactoring
+export COUNCIL_MODEL_CODE_COMPLEX="anthropic/claude-opus-5.5" # Complex refactoring
 ```
 
 ### Per-Subagent Reasoning Configuration (v0.3.0+)
@@ -546,7 +547,7 @@ All subagents have pre-configured reasoning defaults based on task complexity:
 # ~/.config/llm-council/config.yaml
 providers:
   - name: openrouter
-    default_model: anthropic/claude-opus-4-6
+    default_model: anthropic/claude-opus-5.5
   - name: openai
     default_model: gpt-5.4
   - name: gemini
