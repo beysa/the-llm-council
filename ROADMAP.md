@@ -4,17 +4,17 @@
 
 This document outlines the development direction for The LLM Council. We welcome community input on priorities and feature design.
 
-## Current Release: v0.7.0
+## Current Release: v0.8.4
 
 The current release foundation includes:
 
-- **Multi-model council** - Parallel drafts from Claude, GPT-5.4, and Gemini via OpenRouter or direct APIs
+- **Multi-model council** - Parallel drafts from `anthropic/claude-opus-5.5`, `openai/gpt-6.1-sol`, and `google/gemini-3.1-pro-preview` via OpenRouter or direct APIs
 - **Adversarial critique** - Models challenge each other's outputs
 - **Validated synthesis** - JSON schema validation with retry logic
 - **Mode-aware subagents** - primary runtime surface is `router`, `planner`, `researcher`, `drafter`, `critic`, and `synthesizer`, with legacy aliases still supported
 - **Graceful degradation** - Continues if some providers fail
 - **Provider flexibility** - OpenRouter, direct APIs (Anthropic, OpenAI, Google), Vertex AI (Gemini + Claude)
-- **CLI tooling** - `council run`, `council doctor`, `council eval`, `council eval-compare`, `council eval-import-pr`, `council config`
+- **CLI tooling** - `council run`, `council doctor`, `council eval`, `council eval-compare`, `council eval-import-pr`, `council config`, `council version`, `council storage`
 - **Extended reasoning** - Support for thinking/reasoning modes (Anthropic, Google, OpenAI)
 - **Runtime controls** - `runtime_profile`, `reasoning_profile`, routed handoff, and deeper provider readiness checks
 - **Artifact store** - Content-addressed storage with tiered summarization
