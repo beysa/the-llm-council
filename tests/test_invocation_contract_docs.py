@@ -13,9 +13,21 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+SH = shutil.which("sh")
 
 
-@pytest.mark.parametrize("language", ["python", "sh"])
+@pytest.mark.parametrize(
+    "language",
+    [
+        "python",
+        pytest.param(
+            "sh",
+            marks=pytest.mark.skipif(
+                SH is None, reason="the sh example needs a POSIX shell; no sh on PATH"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     ("status", "success", "exit_code"),
     [
@@ -40,8 +52,11 @@ def test_copied_skill_examples_read_result_after_nonzero_exit(
     reference.write_text('# Evidence\n"$(echo not-a-command)"\n')
     calls = tmp_path / "calls.jsonl"
     stub = tmp_path / "council stub"
+    # A shebang ends at the first space, and a Windows interpreter path often has
+    # one; there the stub is reached through the launchers set up below.
+    shebang = "/usr/bin/env python3" if os.name == "nt" else sys.executable
     stub.write_text(
-        f"#!{sys.executable}\n"
+        f"#!{shebang}\n"
         "import json, os, pathlib, sys\n"
         "with open(os.environ['STUB_CALLS'], 'a') as stream:\n"
         "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
@@ -72,7 +87,24 @@ def test_copied_skill_examples_read_result_after_nonzero_exit(
         "STUB_PAYLOAD": json.dumps(payload),
         "STUB_EXIT": str(exit_code),
     }
-    cmd = [sys.executable, "-c", example] if language == "python" else ["sh", "-eu", "-c", example]
+    if os.name == "nt":
+        env["STUB_PYTHON"] = sys.executable
+        if language == "python":
+            # CreateProcess cannot start a shebang file. It can start a batch file,
+            # and this one hands its arguments to the stub. The sh example cannot
+            # use it: cmd.exe mis-parses a quoted batch path with a space there.
+            launcher = tmp_path / "council stub.cmd"
+            launcher.write_text('@"%STUB_PYTHON%" "%~dpn0" %*\n')
+            env["COUNCIL_BIN"] = str(launcher)
+        else:
+            # Git's sh starts the stub by its shebang. That and the example both
+            # call python3, which on Windows is the Microsoft Store alias and not
+            # an interpreter: put the running one first on PATH under that name.
+            shims = tmp_path / "shims"
+            shims.mkdir()
+            (shims / "python3").write_text('#!/bin/sh\nexec "$STUB_PYTHON" "$@"\n', newline="\n")
+            env["PATH"] = f"{shims}{os.pathsep}{env['PATH']}"
+    cmd = [sys.executable, "-c", example] if language == "python" else [SH, "-eu", "-c", example]
     result = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, timeout=15)
     assert result.returncode == exit_code, result.stderr
     assert json.loads(result.stdout)["execution_status"] == status
