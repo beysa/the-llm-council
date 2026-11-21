@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -16,14 +18,19 @@ CONTRACT = Path(__file__).resolve().parents[1] / "skills/council/references/invo
 @pytest.fixture(params=["python", "sh"])
 def run_example(request, tmp_path):
     language = request.param
+    shell = shutil.which("sh") if language == "sh" else None
+    if language == "sh" and shell is None:
+        pytest.skip("POSIX shell 'sh' is not available")
     snippet = re.search(rf"^```{language}\n(.*?)^```", CONTRACT.read_text(), re.M | re.S)
     assert snippet is not None
     script = tmp_path / f"caller.{language}"
-    script.write_text(snippet.group(1))
-    binary = tmp_path / "council"
-    binary.write_text(
-        f"#!{sys.executable}\n"
-        + textwrap.dedent("""\
+    example = snippet.group(1)
+    if language == "sh":
+        example = example.replace("python3", shlex.quote(sys.executable))
+    script.write_text(example)
+    stub = tmp_path / "council_stub.py"
+    stub.write_text(
+        textwrap.dedent("""\
         import json, os, pathlib, sys
         if sys.argv[1:] == ["--version"]:
             print(os.environ["TEST_VERSION"])
@@ -34,7 +41,13 @@ def run_example(request, tmp_path):
         raise SystemExit(int(os.environ["TEST_EXIT"]))
     """)
     )
-    binary.chmod(0o700)
+    if os.name == "nt":
+        binary = tmp_path / "council.cmd"
+        binary.write_text(f'@echo off\n"{sys.executable}" "{stub}" %*\nexit /b %ERRORLEVEL%\n')
+    else:
+        binary = tmp_path / "council"
+        binary.write_text(f"#!{sys.executable}\n" + stub.read_text())
+        binary.chmod(0o700)
     task = tmp_path / "task.txt"
     task.write_text("Synthetic task only")
     calls = tmp_path / "calls.json"
@@ -56,7 +69,7 @@ def run_example(request, tmp_path):
                 {"execution_status": status, "success": success, "run_id": "synthetic-run"}
             ),
         )
-        interpreter = sys.executable if language == "python" else "sh"
+        interpreter = sys.executable if language == "python" else shell
         result = subprocess.run(
             [interpreter, str(script)],
             env=env,
