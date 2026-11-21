@@ -10,7 +10,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # `status` of a --files entry in context_metadata["files"] whose content reached the prompt.
 # The CLI writes it and the orchestrator reads it; one name keeps the two from drifting.
@@ -191,6 +191,21 @@ class CouncilConfig(BaseModel):
             "execution_plan.failovers records the model asked, and the run is degraded."
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_model_count(self) -> CouncilConfig:
+        """Reject model lists that cannot be mapped to the selected providers."""
+        if (
+            self.models is not None
+            and len(self.models) > 1
+            and self.providers != ["openrouter"]
+            and len(self.models) != len(self.providers)
+        ):
+            raise ValueError(
+                f"Got {len(self.models)} models for {len(self.providers)} providers; "
+                "provide either one model for every provider or one model per provider."
+            )
+        return self
 
 
 class CouncilRequest(BaseModel):
