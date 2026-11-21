@@ -250,9 +250,11 @@ async def test_cleanup_rejects_nonfinite_allowance(allowance):
         await _subprocess.terminate_process_tree(proc, grace_seconds=allowance)
 
 
-@pytest.mark.parametrize("pid", [0, os.getpgrp()])
-async def test_cleanup_refuses_callers_process_group(pid):
-    proc = SimpleNamespace(pid=pid, returncode=None)
+# Resolved inside the test: decorator arguments are evaluated at import, before the
+# module-level skip applies, and os.getpgrp does not exist on Windows.
+@pytest.mark.parametrize("own_group", [lambda: 0, lambda: os.getpgrp()], ids=["0", "getpgrp"])
+async def test_cleanup_refuses_callers_process_group(own_group):
+    proc = SimpleNamespace(pid=own_group(), returncode=None)
     with pytest.raises(ValueError, match="owned process group"):
         await _subprocess.terminate_process_tree(proc, grace_seconds=0.1)
 

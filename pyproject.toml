@@ -133,6 +133,8 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# Test this checkout's code even when an editable install points at another one.
+pythonpath = ["src"]
 
 [tool.vulture]
 ignore_names = [
