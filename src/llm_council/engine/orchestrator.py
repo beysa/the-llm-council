@@ -1109,8 +1109,22 @@ class Orchestrator:
         if self._health_report:
             health_report_dict = self._health_report.to_dict()
 
+        # A run that ends without schema-valid output used to leave `error` empty, so
+        # a caller printing it showed "Error: None". One short line; the complete
+        # list stays in `validation_errors`.
+        error: str | None = None
+        if not synthesis_result.ok:
+            attempts = f"{synth_attempts} synthesis attempt{'' if synth_attempts == 1 else 's'}"
+            first_error = " ".join(next(iter(synthesis_result.errors), "").split())
+            if len(first_error) > 200:
+                first_error = first_error[:197] + "..."
+            error = f"No schema-valid output after {attempts}" + (
+                f": {first_error}" if first_error else "."
+            )
+
         return CouncilResult(
             success=synthesis_result.ok,
+            error=error,
             output=synthesis_result.data,
             degraded_output=self._degraded_output,
             drafts=drafts,
