@@ -90,6 +90,7 @@ from llm_council.providers.base import (
     UnusableResponseError,
 )
 from llm_council.providers.openrouter import OpenRouterProvider
+from llm_council.providers.quota_watch import spent_reason
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -177,6 +178,10 @@ class OllamaProvider(OpenRouterProvider):
         wrapped: a streaming request surfaces errors lazily during iteration, past
         this method own try/except.
         """
+        if "ollama.com" in self._base_url:  # quota-watch reads Ollama Cloud, not a local server
+            reason = spent_reason("ollama", self._api_key)
+            if reason:
+                raise RuntimeError(reason)
         try:
             response = await super().generate(request)
         except httpx.HTTPStatusError as exc:

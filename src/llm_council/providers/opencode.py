@@ -68,6 +68,7 @@ from llm_council.providers.base import (
     UnusableResponseError,
 )
 from llm_council.providers.openrouter import OpenRouterProvider, _cut_answer_is_unusable
+from llm_council.providers.quota_watch import spent_reason
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -261,6 +262,10 @@ class OpenCodeGoProvider(OpenRouterProvider):
                 "The OpenCode Go adapter does not stream: its error wording and its cut-off "
                 "check need the whole response. Send the request without stream."
             )
+        if "/inference/go" in self._base_url:  # Go's own endpoint, not OpenCode Zen
+            reason = spent_reason("opencode-go", self._api_key)
+            if reason:
+                raise RuntimeError(reason)
         try:
             response = await super().generate(request)
         except httpx.HTTPStatusError as exc:
