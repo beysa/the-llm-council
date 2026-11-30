@@ -181,7 +181,7 @@ async def test_recovered_attempt_restores_completed_coverage(mock_registry, monk
 async def test_multi_model_selected_drafts_are_model_ids(mock_registry):
     with patch(
         "llm_council.providers.openrouter.create_openrouter_for_model",
-        side_effect=lambda _: mock_registry.get_provider("mock"),
+        side_effect=lambda _model, **_seat: mock_registry.get_provider("mock"),
     ):
         runner = Orchestrator(
             ["openrouter"],

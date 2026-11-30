@@ -2296,7 +2296,9 @@ class Orchestrator:
         for name in provider_names:
             try:
                 if treat_as_models or ("/" in name and name != "openrouter"):
-                    providers[name] = create_openrouter_for_model(name)
+                    # The seat's own reasoning budget, from its providers: entry in config.yaml.
+                    seat_reasoning = self._config.provider_configs.get(name, {}).get("reasoning")
+                    providers[name] = create_openrouter_for_model(name, reasoning=seat_reasoning)
                     continue
                 kwargs = self._config.provider_configs.get(name, {})
                 providers[name] = self._registry.get_provider(name, **kwargs)

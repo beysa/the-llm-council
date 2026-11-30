@@ -9,10 +9,11 @@ Docs: https://openrouter.ai/docs
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, ClassVar
 
 import httpx
@@ -495,23 +496,106 @@ class OpenRouterProvider(ProviderAdapter):
             )
 
 
-def create_openrouter_for_model(model: str) -> OpenRouterProvider:
+def _is_one_complete_json_object(text: str | None) -> bool:
+    """True when ``text`` is one complete JSON object, alone or inside one code fence.
+
+    A cut-off answer can still contain a complete object, such as a JSON example early
+    in a Markdown draft, so only an answer that is nothing but the object passes.
+    """
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[1].strip() if "\n" in cleaned else ""
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3].strip()
+    try:
+        return isinstance(json.loads(cleaned), dict)
+    except (ValueError, RecursionError):  # deep nesting raises RecursionError, not ValueError
+        return False
+
+
+class OpenRouterSeatProvider(OpenRouterProvider):
+    """A council seat named by an OpenRouter model id, such as ``google/gemini-4-carbon``.
+
+    ``reasoning`` is an OpenRouter reasoning object taken from the seat's ``providers:``
+    entry in config.yaml, for example ``{"effort": "medium"}``. It is sent on every
+    request of the seat, structured ones included, in place of the subagent's
+    ``reasoning_effort``. Without it the base adapter sends no reasoning control on a
+    structured request, so a reasoning model thinks at its own default depth inside the
+    same ``max_tokens`` ceiling: on 2026-11-23 Gemini 4 Carbon spent 23,997 of 24,000
+    tokens reasoning in a heavy-schema draft and answered nothing. For Gemini 3 and
+    later Google maps the object to a thinking level, so it steers depth but caps
+    nothing: ``{"max_tokens": 12000}`` still spent 21,569 tokens reasoning.
+
+    An answer that stops at the token ceiling is incomplete, structured or not: council
+    drafts are free text, and a cut-off draft would otherwise be critiqued as finished.
+    It is raised here as a non-retried ``empty_response`` failure that names the seat and
+    its token split, unless it is one complete JSON object, which is kept for the
+    validator. A streaming response is an async iterator whose finish reason is not
+    known here, as in the Ollama adapter.
+    """
+
+    def __init__(self, default_model: str, reasoning: Mapping[str, Any] | None = None) -> None:
+        super().__init__(default_model=default_model)
+        self._seat_reasoning = dict(reasoning) if reasoning else None
+
+    def _build_request_body(self, request: GenerateRequest) -> dict[str, Any]:
+        body = super()._build_request_body(request)
+        if self._seat_reasoning:
+            body.pop("reasoning_effort", None)
+            body["reasoning"] = dict(self._seat_reasoning)
+        return body
+
+    async def generate(
+        self, request: GenerateRequest
+    ) -> GenerateResponse | AsyncIterator[GenerateResponse]:
+        response = await super().generate(request)
+        if (
+            isinstance(response, GenerateResponse)
+            and response.finish_reason == "length"
+            and not _is_one_complete_json_object(response.text)
+        ):
+            raise RuntimeError(self._length_cut_message(response))
+        return response
+
+    def _length_cut_message(self, response: GenerateResponse) -> str:
+        raw: Any = response.raw
+        usage: Any = raw.get("usage") if isinstance(raw, dict) else None
+        details: Any = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+        reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        completion_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        if isinstance(reasoning_tokens, int) and isinstance(completion_tokens, int):
+            split = f"{reasoning_tokens} of {completion_tokens} completion tokens went to reasoning"
+        else:
+            split = "the provider reported no reasoning-token split"
+        return (
+            f"empty_response: {self._default_model} returned no usable answer: it stopped "
+            f"at the token ceiling (finish_reason=length) before the answer was complete; "
+            f"{split}. Give this seat a lower reasoning level in config.yaml (a providers: "
+            f"entry named {self._default_model} with reasoning: effort) or raise --max-tokens."
+        )
+
+
+def create_openrouter_for_model(
+    model: str, *, reasoning: Mapping[str, Any] | None = None
+) -> OpenRouterProvider:
     """Create an OpenRouter provider instance configured for a specific model.
 
     This factory function is used to create multiple provider instances
-    for multi-model council runs.
+    for multi-model council runs, and the seat for every slash-id provider name.
 
     Args:
         model: OpenRouter model ID (e.g., "anthropic/claude-3.5-sonnet").
+        reasoning: Optional OpenRouter reasoning object for this seat, from its
+            ``providers:`` entry in config.yaml (see OpenRouterSeatProvider).
 
     Returns:
-        Configured OpenRouterProvider instance.
+        Configured OpenRouterSeatProvider instance.
 
     Example:
         >>> provider = create_openrouter_for_model("openai/gpt-4o")
         >>> # This provider will always use gpt-4o for requests
     """
-    return OpenRouterProvider(default_model=model)
+    return OpenRouterSeatProvider(default_model=model, reasoning=reasoning)
 
 
 # Register the provider

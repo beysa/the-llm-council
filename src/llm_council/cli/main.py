@@ -292,11 +292,15 @@ def _load_provider_configs() -> dict[str, dict[str, Any]]:
             default_model: gpt-6.1-sol
           - name: gemini
             default_model: gemini-3.1-pro-preview
+          - name: google/gemini-4-carbon
+            reasoning:
+              effort: medium
 
     Returns::
 
         {"openai": {"api_key": "sk-...", "default_model": "gpt-6.1-sol"},
-         "gemini": {"api_key": "AIza...", "default_model": "gemini-3.1-pro-preview"}}
+         "gemini": {"api_key": "AIza...", "default_model": "gemini-3.1-pro-preview"},
+         "google/gemini-4-carbon": {"reasoning": {"effort": "medium"}}}
     """
     config = _load_config()
     providers_list = config.get("providers", [])
@@ -316,6 +320,10 @@ def _load_provider_configs() -> dict[str, dict[str, Any]]:
             kwargs["api_key"] = entry["api_key"]
         if "default_model" in entry:
             kwargs["default_model"] = entry["default_model"]
+        # A slash name is an OpenRouter seat whose name is the model id. Only those take a
+        # reasoning budget: a native adapter has no such kwarg and would fail to start.
+        if "/" in name and isinstance(entry.get("reasoning"), dict):
+            kwargs["reasoning"] = dict(entry["reasoning"])
         if kwargs:
             result[name] = kwargs
     return result
