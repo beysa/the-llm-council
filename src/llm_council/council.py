@@ -14,7 +14,7 @@ from llm_council.engine.orchestrator import (
     OrchestratorConfig,
     _CouncilRunCancelled,
 )
-from llm_council.protocol.types import CouncilConfig
+from llm_council.protocol.types import CouncilConfig, check_model_count
 
 
 class Council:
@@ -46,12 +46,25 @@ class Council:
             config: Optional configuration override.
         """
         self._providers = providers or (config.providers if config else ["openrouter"])
-        self.config = (
-            config.model_copy(update={"providers": self._providers})
-            if config
-            else CouncilConfig(providers=self._providers)
-        )
+        if config:
+            update: dict[str, Any] = {"providers": self._providers}
+            if providers:
+                # An explicit provider list wins over the per-subagent lists.
+                update["providers_by_subagent"] = {}
+            self.config = config.model_copy(update=update)
+        else:
+            self.config = CouncilConfig(providers=self._providers)
+        # model_copy skips CouncilConfig's own check.
+        check_model_count(self.config.providers, self.config.models)
         self._orchestrator = self._build_orchestrator(self.config)
+
+    @staticmethod
+    def _config_for(subagent: str, config: CouncilConfig) -> CouncilConfig:
+        """The config a run of ``subagent`` uses: its own provider list, when one is set."""
+        listed = config.providers_by_subagent.get(subagent)
+        if listed and not config.models and list(listed) != list(config.providers):
+            return config.model_copy(update={"providers": list(listed)})
+        return config
 
     def _build_orchestrator_config(self, config: CouncilConfig) -> OrchestratorConfig:
         """Convert CouncilConfig to OrchestratorConfig."""
@@ -113,7 +126,13 @@ class Council:
         if effective_follow_router and subagent != "router":
             raise ValueError("follow_router can only be used when subagent='router'")
 
-        initial_result = await self._orchestrator.run(task=task, subagent=subagent)
+        run_config = self._config_for(subagent, self.config)
+        orchestrator = (
+            self._orchestrator
+            if run_config is self.config
+            else self._build_orchestrator(run_config)
+        )
+        initial_result = await orchestrator.run(task=task, subagent=subagent)
         if not effective_follow_router:
             return initial_result
 
@@ -158,6 +177,7 @@ class Council:
                 else [],
             }
         )
+        routed_config = self._config_for(routed_subagent, routed_config)
         routed_orchestrator = self._build_orchestrator(routed_config)
         cancellation: _CouncilRunCancelled | None = None
         try:

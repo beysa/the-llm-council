@@ -24,10 +24,12 @@ import pytest
 
 from llm_council.engine.orchestrator import Orchestrator
 from llm_council.providers.base import (
+    ErrorType,
     GenerateRequest,
     Message,
     ReasoningConfig,
     StructuredOutputConfig,
+    classify_error,
 )
 from llm_council.providers.cli import codex as codex_module
 from llm_council.providers.cli.codex import CodexCLIProvider
@@ -506,6 +508,28 @@ async def test_openai_key_alone_does_not_become_codex_auth(isolated_env, monkeyp
     with pytest.raises(ValueError, match="no supported auth"):
         await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
     assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [{"synthetic_future_field": "x"}, {"oauth_provenance": None}, {"login_owner_id": ""}, None],
+    ids=["token-shape", "provenance", "login-owner", "no-auth"],
+)
+async def test_a_refused_sign_in_fails_over_as_an_auth_error(isolated_env, monkeypatch, extra):
+    """The GPT seat has a configured failover; a refused sign-in must reach it at once.
+
+    Classified as unknown, the refusal was retried on the same file and the seat dropped.
+    """
+    monkeypatch.delenv("CODEX_API_KEY")
+    if extra is not None:
+        root = isolated_env / ".codex"
+        root.mkdir()
+        _chatgpt_sign_in(root, extra)
+    stub_cli(monkeypatch)
+    with pytest.raises(ValueError) as excinfo:
+        await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
+    assert classify_error(str(excinfo.value)) is ErrorType.AUTH
 
 
 @pytest.mark.parametrize("source", ["file", "codex-key", "missing"])

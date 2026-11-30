@@ -21,6 +21,7 @@ from llm_council.providers.base import (
     GenerateRequest,
     Message,
     ReasoningConfig,
+    StructuredOutputConfig,
     classify_error,
 )
 from llm_council.providers.opencode import (
@@ -33,6 +34,7 @@ from llm_council.providers.registry import get_registry
 CHAT_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
 USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
 RESETS = "2026-12-07T00:00:00.000Z"
+SCHEMA = StructuredOutputConfig(json_schema={"type": "object"}, name="test_schema")
 SEATS = [
     (OpenCodeGoProvider, "opencode", "kimi-k3.1-pro"),
     (OpenCodeKimiProvider, "opencode-kimi", "kimi-k3.1-pro"),
@@ -291,12 +293,63 @@ async def test_a_rejected_key_fails_over_as_auth() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_answer_cut_at_the_ceiling_is_an_empty_response() -> None:
-    error = await _failure(lambda request: _answer("half an ans", finish_reason="length"))
+@pytest.mark.parametrize(
+    ("text", "kwargs"),
+    [
+        ("", {}),
+        ('{"half": "an ans', {"structured_output": SCHEMA}),
+    ],
+    ids=["empty", "structured"],
+)
+async def test_an_unusable_answer_cut_at_the_ceiling_is_an_empty_response(
+    text: str, kwargs: dict[str, object]
+) -> None:
+    with pytest.raises(Exception) as excinfo:
+        await _provider(lambda request: _answer(text, finish_reason="length")).generate(
+            _request(**kwargs)
+        )
+    error = excinfo.value
 
     assert str(error).startswith("empty_response:")
     assert "--max-tokens" in str(error)
     assert classify_error(_policy_text(error)) == ErrorType.EMPTY_RESPONSE
+
+
+@pytest.mark.asyncio
+async def test_a_free_text_answer_cut_at_the_ceiling_is_returned() -> None:
+    """A cut prose answer still reaches the run; the orchestrator warns about the cut."""
+    response = await _provider(
+        lambda request: _answer("half an ans", finish_reason="length")
+    ).generate(_request())
+
+    assert response.text == "half an ans"
+    assert response.finish_reason == "length"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        httpx.Response(
+            404,
+            json={"error": {"type": "NotFoundError", "message": "Model kimi-k3.1-pro not found"}},
+        ),
+        httpx.Response(
+            400,
+            json={"error": {"type": "MissingSessionID", "message": "x-opencode-session required"}},
+        ),
+        httpx.Response(
+            403, json={"type": "error", "error": {"type": "PolicyError", "message": "Region"}}
+        ),
+        httpx.Response(403, text="Forbidden"),
+    ],
+    ids=["404-model", "400-session", "403-policy", "403-bare"],
+)
+async def test_a_refused_model_or_request_fails_over_at_once(refusal: httpx.Response) -> None:
+    """Go cannot serve the seat: its next hop should, without a retry first."""
+    error = await _failure(lambda request: refusal)
+
+    assert classify_error(_policy_text(error)) == ErrorType.MODEL_UNAVAILABLE
 
 
 @pytest.mark.asyncio

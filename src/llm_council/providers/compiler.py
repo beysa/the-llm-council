@@ -8,6 +8,8 @@ here so they can be tested and surfaced in execution metadata.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -34,6 +36,7 @@ from llm_council.providers.openai import (
 )
 from llm_council.providers.openrouter import (
     _prepare_structured_output_schema,
+    seat_reasoning_object,
 )
 from llm_council.providers.openrouter import (
     _supports_cache_control_model as _openrouter_supports_cache_control_model,
@@ -87,8 +90,15 @@ class CompiledProviderRequest:
 def compile_request_for_provider(
     provider_name: str,
     request: GenerateRequest,
+    *,
+    seat_reasoning: Mapping[str, Any] | None = None,
 ) -> CompiledProviderRequest:
-    """Compile a generic request to the effective request for one provider."""
+    """Compile a generic request to the effective request for one provider.
+
+    ``seat_reasoning`` is the reasoning object configured for an OpenRouter seat (see
+    ``OpenRouterSeatProvider``). The seat sends it in place of the subagent's effort,
+    structured requests included, so the decision log records what the seat sends.
+    """
 
     compiled = request.model_copy(deep=True)
     decisions: list[CompilationDecision] = []
@@ -355,7 +365,24 @@ def compile_request_for_provider(
                     )
 
     elif identity == "openrouter":
-        if compiled.structured_output and compiled.reasoning and compiled.reasoning.enabled:
+        if seat_reasoning:
+            # The seat applies the run's profile to its own object, so it keeps the request's
+            # reasoning (light asks for low, off for none) instead of having it dropped.
+            sent = seat_reasoning_object(seat_reasoning, compiled.reasoning)
+            if sent:
+                decide(
+                    "reasoning",
+                    "transformed",
+                    f"seat sends its configured reasoning {json.dumps(sent, sort_keys=True)} "
+                    "in place of reasoning_effort",
+                )
+            else:
+                decide(
+                    "reasoning",
+                    "dropped",
+                    "the run's reasoning profile turned the seat's configured reasoning off",
+                )
+        elif compiled.structured_output and compiled.reasoning and compiled.reasoning.enabled:
             update(reasoning=None)
             decide(
                 "reasoning",

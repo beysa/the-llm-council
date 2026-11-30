@@ -834,20 +834,26 @@ class CodexCLIProvider(ProviderAdapter):
                     or set(tokens) - fields - {"oauth_provenance", "login_owner_id"}
                     or not all(isinstance(tokens[x], str) and tokens[x] for x in fields)
                 ):
-                    raise ValueError("Codex unsupported ChatGPT auth token shape")
+                    raise ValueError(
+                        "Codex authentication failed: unsupported ChatGPT auth token shape"
+                    )
                 if "oauth_provenance" in tokens and tokens["oauth_provenance"] != {
                     "issuer": "https://auth.openai.com",
                     "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
                 }:
-                    raise ValueError("Codex unsupported ChatGPT auth provenance")
+                    raise ValueError(
+                        "Codex authentication failed: unsupported ChatGPT auth provenance"
+                    )
                 if "login_owner_id" in tokens and not (
                     isinstance(tokens["login_owner_id"], str) and tokens["login_owner_id"]
                 ):
-                    raise ValueError("Codex unsupported ChatGPT login owner")
+                    raise ValueError("Codex authentication failed: unsupported ChatGPT login owner")
                 category = "chatgpt"
                 account = tokens["account_id"]
             else:
-                raise ValueError("Codex unsupported or ambiguous auth file identity")
+                raise ValueError(
+                    "Codex authentication failed: unsupported or ambiguous auth file identity"
+                )
         native = {"cli_auth_credentials_store": "file", "model_provider": "openai"}
         method = config.get("forced_login_method")
         if method is not None:
@@ -1394,7 +1400,10 @@ class CodexCLIProvider(ProviderAdapter):
             raise RuntimeError("Codex CLI not found")
         runtime = self._resolve_runtime()
         if runtime.category == "missing":
-            raise ValueError("Codex has no supported auth in the selected root or CODEX_API_KEY")
+            raise ValueError(
+                "Codex authentication failed: no supported auth in the selected root "
+                "or CODEX_API_KEY"
+            )
         cli_home = self._create_isolated_cli_home(runtime)
         version = "not observed"
         try:

@@ -80,6 +80,35 @@ def test_config_without_defaults_is_unchanged(isolated_home):
     assert result.output.strip() == "Configuration is valid."
 
 
+def test_a_new_config_validates_without_a_line(isolated_home):
+    """`config --init` writes only keys this version reads, so its own file is clean."""
+    created = runner.invoke(cli_main.app, ["config", "--init"])
+    assert created.exit_code == 0, created.output
+
+    result = runner.invoke(cli_main.app, ["config", "--validate"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "Configuration is valid."
+
+
+def test_a_subagent_name_that_no_run_looks_up_is_named(isolated_home):
+    """A misspelt or alias key under providers_by_subagent never applies; say so."""
+    config = (
+        "defaults:\n"
+        "  providers_by_subagent:\n"
+        "    reseacher: [claude]\n"
+        "    reviewer: [claude]\n"
+        "    critic: [claude]\n"
+    )
+
+    result = _validate(isolated_home, config)
+
+    assert result.exit_code == 0, result.output
+    assert "defaults.providers_by_subagent.reseacher" in result.output
+    assert "defaults.providers_by_subagent.reviewer" in result.output
+    assert "defaults.providers_by_subagent.critic" not in result.output
+
+
 def test_no_key_the_cli_reads_is_named(isolated_home):
     """Guard for the key list in `--validate`: wiring a new key up must update it too."""
     source = Path(cli_main.__file__).read_text(encoding="utf-8")

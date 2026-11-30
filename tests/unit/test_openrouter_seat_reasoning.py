@@ -10,6 +10,7 @@ ceiling, and its cut-off free-text draft was critiqued as if it were finished.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -160,41 +161,138 @@ REQUESTS = pytest.mark.parametrize(
 )
 
 
-@pytest.mark.asyncio
-@REQUESTS
-@pytest.mark.parametrize(
-    "content",
-    [
-        '{"result": "cut mid-obj',
-        # A complete inner object does not make the cut-off outer one usable.
-        '{"result": {"a": 1}, "more": "cut',
-        '```json\n{"result": "cut',
-        # A complete object followed by more text was still being written.
-        '{"result": "ok"} and a closing sentence cut mid-wo',
-        # A Markdown draft cut mid-sentence, the shape Carbon returned in council 9e42e7ac.
-        "# Design\n\nThe seat should send",
-        # An early, complete JSON example does not make the cut-off draft usable.
-        '# Design\n```json\n{"a": 1}\n```\nThen the seat sho',
-        # Deep nesting makes json.loads raise RecursionError instead of ValueError.
-        pytest.param('{"result": ' + "[" * 5000, id="deep-nesting"),
-        None,
-    ],
-)
-async def test_seat_rejects_an_answer_cut_at_the_ceiling(
-    monkeypatch, make_request, content
-) -> None:
-    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
-    seat = create_openrouter_for_model(SEAT)
+CUT_OFF = [
+    '{"result": "cut mid-obj',
+    # A complete inner object does not make the cut-off outer one usable.
+    '{"result": {"a": 1}, "more": "cut',
+    '```json\n{"result": "cut',
+    # A complete object followed by more text was still being written.
+    '{"result": "ok"} and a closing sentence cut mid-wo',
+    # A Markdown draft cut mid-sentence, the shape Carbon returned in council 9e42e7ac.
+    "# Design\n\nThe seat should send",
+    # An early, complete JSON example does not make the cut-off draft usable.
+    '# Design\n```json\n{"a": 1}\n```\nThen the seat sho',
+    # Deep nesting makes json.loads raise RecursionError instead of ValueError.
+    pytest.param('{"result": ' + "[" * 5000, id="deep-nesting"),
+]
 
-    with pytest.raises(RuntimeError) as caught:
-        await _generate(seat, make_request(), _finished(content))
 
+def _assert_refused(caught: pytest.ExceptionInfo[RuntimeError]) -> None:
     message = str(caught.value)
     # empty_response is non-retryable: a retry would pay for the same cut-off answer again.
     assert classify_error(message) is ErrorType.EMPTY_RESPONSE
     assert SEAT in message
     assert "finish_reason=length" in message
     assert "23997 of 24000" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", CUT_OFF)
+async def test_seat_rejects_a_structured_answer_cut_at_the_ceiling(monkeypatch, content) -> None:
+    """An answer owed as one JSON object is unusable once the ceiling cut it."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
+    seat = create_openrouter_for_model(SEAT)
+
+    with pytest.raises(RuntimeError) as caught:
+        await _generate(seat, _structured(), _finished(content))
+
+    _assert_refused(caught)
+
+
+@pytest.mark.asyncio
+@REQUESTS
+@pytest.mark.parametrize("content", [None, "", "  \n"])
+async def test_seat_rejects_an_empty_answer_cut_at_the_ceiling(
+    monkeypatch, make_request, content
+) -> None:
+    """Carbon's 2026-11-23 failure: all tokens went to reasoning and nothing was answered."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
+    seat = create_openrouter_for_model(SEAT)
+
+    with pytest.raises(RuntimeError) as caught:
+        await _generate(seat, make_request(), _finished(content))
+
+    _assert_refused(caught)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["# Design\n\nThe seat should send", '{"result": "cut mid'])
+async def test_seat_returns_a_free_text_answer_cut_at_the_ceiling(monkeypatch, content) -> None:
+    """A cut prose answer still reaches the run, as it did before 2026-11-23: refusing it
+    dropped critique seats and failed whole runs. The orchestrator warns about the cut."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
+    seat = create_openrouter_for_model(SEAT)
+
+    response = await _generate(seat, _plain(), _finished(content))
+
+    assert response.text == content
+    assert response.finish_reason == "length"
+
+
+def test_reasoning_profile_off_sends_no_seat_reasoning() -> None:
+    seat = _seat_from_config({"effort": "medium"})
+    off = ReasoningConfig(enabled=False)
+
+    for request in (
+        GenerateRequest(prompt="Synthetic test", reasoning=off),
+        _structured(reasoning=off),
+    ):
+        body = seat._build_request_body(request)
+        assert "reasoning" not in body
+        assert "reasoning_effort" not in body
+
+
+def test_a_lower_requested_effort_lowers_the_seat_reasoning() -> None:
+    """--reasoning-profile light asks for low; the seat's medium must not raise it."""
+    seat = _seat_from_config({"effort": "medium"})
+
+    body = seat._build_request_body(
+        GenerateRequest(
+            prompt="Synthetic test", reasoning=ReasoningConfig(enabled=True, effort="low")
+        )
+    )
+
+    assert body["reasoning"] == {"effort": "low"}
+
+
+@pytest.mark.asyncio
+async def test_a_structured_light_request_sends_and_records_the_lowered_seat_reasoning(
+    monkeypatch,
+) -> None:
+    """The compiled request keeps the run's reasoning for the seat, and the run records
+    what the seat really sent instead of claiming the reasoning was dropped."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
+    runner = Orchestrator(
+        [SEAT],
+        OrchestratorConfig(
+            provider_configs={SEAT: {"reasoning": {"effort": "medium"}}},
+            enable_artifacts=False,
+            enable_health_check=False,
+        ),
+    )
+    providers, _ = runner._instantiate_providers([SEAT])
+    seat = providers[SEAT]
+    runner._execution_plan = {}
+    bodies: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=_finished('{"result": "ok"}', "stop"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with patch.object(seat, "_get_client", new_callable=AsyncMock, return_value=client):
+            await runner._call_provider(
+                SEAT,
+                seat,
+                _structured(reasoning=ReasoningConfig(enabled=True, effort="low")),
+                phase="synthesis",
+            )
+
+    assert bodies[0]["reasoning"] == {"effort": "low"}
+    compiled = runner._execution_plan["phase_request_compilation"]["synthesis"][0]
+    reasoning = [d for d in compiled["decisions"] if d["option"] == "reasoning"]
+    assert [d["action"] for d in reasoning] == ["transformed"], reasoning
+    assert '"low"' in reasoning[0]["detail"]
 
 
 @pytest.mark.asyncio

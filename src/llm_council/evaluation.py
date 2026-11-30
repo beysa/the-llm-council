@@ -12,7 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from llm_council.council import Council
 from llm_council.engine.orchestrator import CouncilResult
-from llm_council.protocol.types import CouncilConfig, ReasoningProfile, RuntimeProfile
+from llm_council.protocol.types import (
+    CouncilConfig,
+    ReasoningProfile,
+    RuntimeProfile,
+    check_model_count,
+)
 
 
 class EvalExpectations(BaseModel):
@@ -271,9 +276,11 @@ async def run_eval_comparison(
     base = base_config or CouncilConfig()
     results: list[EvalVariantResult] = []
     selected_variants = _select_variants(variants.variants, variant_names=variant_names)
+    # Merge every variant first: one whose models cannot pair with its providers stops
+    # the comparison before any variant has run.
+    merged = [(variant, _merge_variant_config(base, variant)) for variant in selected_variants]
 
-    for variant in selected_variants:
-        variant_config = _merge_variant_config(base, variant)
+    for variant, variant_config in merged:
         report = await run_eval_dataset(
             dataset,
             base_config=variant_config,
@@ -552,9 +559,13 @@ def _merge_variant_config(base: CouncilConfig, variant: EvalVariant) -> CouncilC
     model_overrides = dict(base.model_overrides)
     model_overrides.update(variant.model_overrides)
 
-    return base.model_copy(
+    merged = base.model_copy(
         update={
             "providers": list(variant.providers) if variant.providers else list(base.providers),
+            # A variant's own provider list wins over the per-subagent lists.
+            "providers_by_subagent": (
+                {} if variant.providers else dict(base.providers_by_subagent)
+            ),
             "models": list(variant.models) if variant.models is not None else base.models,
             "provider_configs": provider_configs,
             "model_overrides": model_overrides,
@@ -575,6 +586,9 @@ def _merge_variant_config(base: CouncilConfig, variant: EvalVariant) -> CouncilC
             ),
         }
     )
+    # model_copy skips CouncilConfig's own check.
+    check_model_count(merged.providers, merged.models)
+    return merged
 
 
 def _load_case_context(case: EvalCase, dataset: EvalDataset) -> str | None:

@@ -7,6 +7,7 @@ These types enable JSON-lines stdin/stdout communication for IDE integration.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import Enum
 from typing import Any
 
@@ -15,6 +16,26 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 # `status` of a --files entry in context_metadata["files"] whose content reached the prompt.
 # The CLI writes it and the orchestrator reads it; one name keeps the two from drifting.
 FILE_STATUS_INCLUDED = "included"
+
+
+def check_model_count(providers: Sequence[str], models: Sequence[str] | None) -> None:
+    """Reject a model list that cannot be mapped to the providers.
+
+    One model is shared by every provider, one per provider keeps positional pairing,
+    and a lone ``openrouter`` provider takes any number (a multi-model council). Code
+    that swaps providers in with ``model_copy`` skips CouncilConfig's validator, so it
+    calls this itself.
+    """
+    if (
+        models is not None
+        and len(models) > 1
+        and list(providers) != ["openrouter"]
+        and len(models) != len(providers)
+    ):
+        raise ValueError(
+            f"Got {len(models)} models for {len(providers)} providers; "
+            "provide either one model for every provider or one model per provider."
+        )
 
 
 class SummaryTier(str, Enum):
@@ -191,20 +212,20 @@ class CouncilConfig(BaseModel):
             "execution_plan.failovers records the model asked, and the run is degraded."
         ),
     )
+    providers_by_subagent: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Provider list per subagent, used in place of `providers` whenever the council "
+            "runs that subagent, a router's follow-up and an eval case included. Set only "
+            "when no provider list was given explicitly; ignored when `models` is set, "
+            "since models pair with providers by position."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_model_count(self) -> CouncilConfig:
         """Reject model lists that cannot be mapped to the selected providers."""
-        if (
-            self.models is not None
-            and len(self.models) > 1
-            and self.providers != ["openrouter"]
-            and len(self.models) != len(self.providers)
-        ):
-            raise ValueError(
-                f"Got {len(self.models)} models for {len(self.providers)} providers; "
-                "provide either one model for every provider or one model per provider."
-            )
+        check_model_count(self.providers, self.models)
         return self
 
 

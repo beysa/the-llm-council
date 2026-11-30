@@ -2837,8 +2837,12 @@ class TestProviderFailover:
             await orch._call_provider("mock", dead, request, phase="draft", remaining_providers=0)
 
     @pytest.mark.asyncio
-    async def test_failover_happens_at_most_once_per_call(self):
-        """FO-04: a flapping fallback must not ping-pong inside the retry loop."""
+    async def test_each_provider_serves_at_most_once_per_call(self):
+        """FO-04: a flapping fallback must not ping-pong inside the retry loop.
+
+        A failover may fail over in turn along the fallbacks map, but no provider is
+        built twice in one call; this map has one hop, so it is built once.
+        """
         orch = self._orchestrator({"mock": "openrouter/backup"})
         dead = MagicMock()
         dead.generate = AsyncMock(side_effect=TimeoutError("upstream request timed out"))

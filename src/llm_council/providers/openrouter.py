@@ -24,6 +24,8 @@ from llm_council.providers.base import (
     GenerateResponse,
     ProviderAdapter,
     ProviderCapabilities,
+    ReasoningConfig,
+    UnusableResponseError,
 )
 
 # Default model, checked against OpenRouter's catalogue on 2026-09-21 (see DEFAULT_MODEL_PACKS
@@ -513,36 +515,86 @@ def _is_one_complete_json_object(text: str | None) -> bool:
         return False
 
 
+def _cut_answer_is_unusable(request: GenerateRequest, response: GenerateResponse) -> bool:
+    """Is an answer that stopped at the token ceiling unusable?
+
+    It is when nothing was answered, or when the request asked for JSON and the object
+    never closed. A cut free-text answer is still the seat's answer: refusing it dropped
+    critique seats and failed whole runs (pre-push review, 2026-11-30).
+    """
+    if not (response.text or "").strip():
+        return True
+    expects_json = request.structured_output is not None or request.response_format is not None
+    return expects_json and not _is_one_complete_json_object(response.text)
+
+
+# Effort levels from shallow to deep, for lowering a seat's configured effort.
+_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def seat_reasoning_object(
+    configured: Mapping[str, Any] | None, requested: ReasoningConfig | None
+) -> dict[str, Any] | None:
+    """The reasoning object a seat sends: its configured one, within the run's profile.
+
+    ``--reasoning-profile off`` (``enabled=False``) or an effort of ``none`` sends no
+    reasoning control at all, and a requested effort below the configured one (``light``
+    asks for ``low``) lowers it. Otherwise the configured object goes out unchanged.
+    """
+    if not configured:
+        return None
+    if requested is not None and (not requested.enabled or requested.effort == "none"):
+        return None
+    sent = dict(configured)
+    effort = requested.effort if requested is not None else None
+    cap = sent.get("effort")
+    if (
+        effort in _REASONING_EFFORTS
+        and cap in _REASONING_EFFORTS
+        and _REASONING_EFFORTS.index(effort) < _REASONING_EFFORTS.index(cap)
+    ):
+        sent["effort"] = effort
+    return sent
+
+
 class OpenRouterSeatProvider(OpenRouterProvider):
     """A council seat named by an OpenRouter model id, such as ``google/gemini-4-carbon``.
 
     ``reasoning`` is an OpenRouter reasoning object taken from the seat's ``providers:``
     entry in config.yaml, for example ``{"effort": "medium"}``. It is sent on every
     request of the seat, structured ones included, in place of the subagent's
-    ``reasoning_effort``. Without it the base adapter sends no reasoning control on a
-    structured request, so a reasoning model thinks at its own default depth inside the
-    same ``max_tokens`` ceiling: on 2026-11-23 Gemini 4 Carbon spent 23,997 of 24,000
-    tokens reasoning in a heavy-schema draft and answered nothing. For Gemini 3 and
-    later Google maps the object to a thinking level, so it steers depth but caps
+    ``reasoning_effort``, within the run's reasoning profile (see
+    ``seat_reasoning_object``). Without it the base adapter sends no reasoning control
+    on a structured request, so a reasoning model thinks at its own default depth inside
+    the same ``max_tokens`` ceiling: on 2026-11-23 Gemini 4 Carbon spent 23,997 of
+    24,000 tokens reasoning in a heavy-schema draft and answered nothing. For Gemini 3
+    and later Google maps the object to a thinking level, so it steers depth but caps
     nothing: ``{"max_tokens": 12000}`` still spent 21,569 tokens reasoning.
 
-    An answer that stops at the token ceiling is incomplete, structured or not: council
-    drafts are free text, and a cut-off draft would otherwise be critiqued as finished.
-    It is raised here as a non-retried ``empty_response`` failure that names the seat and
-    its token split, unless it is one complete JSON object, which is kept for the
-    validator. A streaming response is an async iterator whose finish reason is not
-    known here, as in the Ollama adapter.
+    An answer that stops at the token ceiling with nothing in it, or with a JSON object
+    the request asked for that never closed, is raised here as a non-retried
+    ``empty_response`` failure that names the seat and its token split; the error keeps
+    the response, so its tokens are still counted. A cut free-text answer is returned,
+    and the orchestrator warns that it was cut. A streaming response is an async
+    iterator whose finish reason is not known here, as in the Ollama adapter.
     """
 
     def __init__(self, default_model: str, reasoning: Mapping[str, Any] | None = None) -> None:
         super().__init__(default_model=default_model)
         self._seat_reasoning = dict(reasoning) if reasoning else None
 
+    @property
+    def seat_reasoning(self) -> dict[str, Any] | None:
+        """The reasoning object configured for this seat, if any."""
+        return dict(self._seat_reasoning) if self._seat_reasoning else None
+
     def _build_request_body(self, request: GenerateRequest) -> dict[str, Any]:
         body = super()._build_request_body(request)
         if self._seat_reasoning:
             body.pop("reasoning_effort", None)
-            body["reasoning"] = dict(self._seat_reasoning)
+            sent = seat_reasoning_object(self._seat_reasoning, request.reasoning)
+            if sent:
+                body["reasoning"] = sent
         return body
 
     async def generate(
@@ -552,9 +604,9 @@ class OpenRouterSeatProvider(OpenRouterProvider):
         if (
             isinstance(response, GenerateResponse)
             and response.finish_reason == "length"
-            and not _is_one_complete_json_object(response.text)
+            and _cut_answer_is_unusable(request, response)
         ):
-            raise RuntimeError(self._length_cut_message(response))
+            raise UnusableResponseError(self._length_cut_message(response), response=response)
         return response
 
     def _length_cut_message(self, response: GenerateResponse) -> str:

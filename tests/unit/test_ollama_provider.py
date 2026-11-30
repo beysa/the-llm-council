@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from llm_council.engine.orchestrator import Orchestrator
 from llm_council.protocol.types import CouncilConfig
-from llm_council.providers.base import GenerateRequest, GenerateResponse, Message, ReasoningConfig
+from llm_council.providers.base import (
+    ErrorType,
+    GenerateRequest,
+    GenerateResponse,
+    Message,
+    ReasoningConfig,
+    classify_error,
+)
 from llm_council.providers.ollama import (
     OllamaDeepSeekProvider,
     OllamaKimiProvider,
@@ -237,6 +245,36 @@ async def test_truncated_response_raises_instead_of_being_scored(
 
     assert "finish_reason='length'" in str(excinfo.value)
     assert "--max-tokens" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_a_truncated_answer_fails_over_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As the middle hop of a chain, a cut answer must hand over now, not after a paid retry."""
+
+    async def fake_generate(self: object, request: GenerateRequest) -> GenerateResponse:
+        return GenerateResponse(text="half an ans", finish_reason="length", model="kimi-k3")
+
+    monkeypatch.setattr(OpenRouterProvider, "generate", fake_generate)
+
+    with pytest.raises(OllamaOutputTruncatedError) as excinfo:
+        await OllamaProvider(api_key="sk-test").generate(
+            GenerateRequest(messages=[Message(role="user", content="hi")])
+        )
+
+    assert classify_error(str(excinfo.value)) is ErrorType.EMPTY_RESPONSE
+
+
+@pytest.mark.asyncio
+async def test_a_missing_key_fails_over_as_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    offline = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+
+    with pytest.raises(ValueError) as excinfo:
+        await OllamaProvider(http_client=offline).generate(
+            GenerateRequest(messages=[Message(role="user", content="hi")])
+        )
+
+    assert classify_error(str(excinfo.value)) is ErrorType.AUTH
 
 
 @pytest.mark.asyncio

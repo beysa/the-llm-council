@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +36,18 @@ class OtherDummyProvider(DummyProvider):
 
 def _reset_registry_singleton() -> None:
     ProviderRegistry._instance = None
+
+
+@pytest.fixture(autouse=True)
+def _restore_registry_singleton() -> Iterator[None]:
+    """These tests replace the process-wide registry; put the real one back afterwards.
+
+    Without this the last test leaves a registry holding only fake providers, and any
+    test that runs later and looks up a real provider fails.
+    """
+    saved = ProviderRegistry._instance
+    yield
+    ProviderRegistry._instance = saved
 
 
 def test_registry_is_singleton() -> None:

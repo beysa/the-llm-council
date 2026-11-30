@@ -29,14 +29,18 @@ this adapter reads Go's usage endpoint once, and when a meter reports
 ``rate-limited`` it raises a billing-classified error, which the degradation
 policy fails over at once. Any other 429 stays a retryable rate limit. A 403
 whose error type is Go's ``EntitlementError`` (the key has no active Go
-subscription) is billing too; any other 403 keeps its own wording. A missing key
-is worded as an authentication failure for the same reason: an unclassified
-error earns one retry and then drops the seat without failing over.
+subscription) is billing too. Any other 400, 403 or 404 (a model Go no longer
+serves, a request it refuses) is worded as an unsupported model, which fails over
+at once as well. A missing key is worded as an authentication failure for the same
+reason: an unclassified error earns one retry and then drops the seat without
+failing over.
 
 Structured output is reported ``False`` for the reason given in ``ollama.py``:
 the orchestrator's prompt-based JSON path keeps open-weight seats from vanishing
-silently on heavy schemas. An answer cut at the token ceiling is an
-``empty_response`` failure, as in ``OpenRouterSeatProvider``. Streaming is not
+silently on heavy schemas. An answer cut at the token ceiling with nothing in it,
+or with an unfinished JSON object the request asked for, is an ``empty_response``
+failure, as in ``OpenRouterSeatProvider``; a cut free-text answer is returned and
+the orchestrator warns about it. Streaming is not
 offered: the council never streams, and a stream would surface Go's errors and
 its finish reason during iteration, past the wording and the cut check above.
 
@@ -57,8 +61,13 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import httpx
 
-from llm_council.providers.base import DoctorResult, GenerateResponse, ProviderCapabilities
-from llm_council.providers.openrouter import OpenRouterProvider, _is_one_complete_json_object
+from llm_council.providers.base import (
+    DoctorResult,
+    GenerateResponse,
+    ProviderCapabilities,
+    UnusableResponseError,
+)
+from llm_council.providers.openrouter import OpenRouterProvider, _cut_answer_is_unusable
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -226,6 +235,17 @@ class OpenCodeGoProvider(OpenRouterProvider):
                     "OpenCode Go usage limit reached: the plan does not include more usage "
                     f"until the {', '.join(spent)} resets (HTTP 429): {body}"
                 )
+        if status in (400, 403, 404):
+            # Go no longer serves the model, or refuses the request: the seat's next hop
+            # is another provider, so hand over now instead of after a retry.
+            kind = _error_type(exc.response)
+            label = f"HTTP {status} {kind}" if kind else f"HTTP {status}"
+            return httpx.HTTPStatusError(
+                f"OpenCode Go cannot serve this seat ({label}): unsupported model or request. "
+                f"{exc}\nResponse body: {body}",
+                request=exc.request,
+                response=exc.response,
+            )
         return httpx.HTTPStatusError(
             f"{exc}\nResponse body: {body}",
             request=exc.request,
@@ -249,13 +269,14 @@ class OpenCodeGoProvider(OpenRouterProvider):
         if (
             isinstance(response, GenerateResponse)
             and response.finish_reason == "length"
-            and not _is_one_complete_json_object(response.text)
+            and _cut_answer_is_unusable(request, response)
         ):
             model = response.model or request.model or self._default_model
-            raise RuntimeError(
+            raise UnusableResponseError(
                 f"empty_response: OpenCode Go model {model} stopped at the token ceiling "
                 "(finish_reason=length) before the answer was complete. Raise --max-tokens "
-                "(24000 is the standing default for structured subagents) or shorten the task."
+                "(24000 is the standing default for structured subagents) or shorten the task.",
+                response=response,
             )
         return response
 

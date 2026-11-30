@@ -82,7 +82,12 @@ from typing import TYPE_CHECKING, ClassVar
 
 import httpx
 
-from llm_council.providers.base import DoctorResult, GenerateResponse, ProviderCapabilities
+from llm_council.providers.base import (
+    DoctorResult,
+    GenerateResponse,
+    ProviderCapabilities,
+    UnusableResponseError,
+)
 from llm_council.providers.openrouter import OpenRouterProvider
 
 if TYPE_CHECKING:
@@ -96,11 +101,13 @@ if TYPE_CHECKING:
 _ERROR_BODY_MAX_CHARS = 500
 
 
-class OllamaOutputTruncatedError(RuntimeError):
+class OllamaOutputTruncatedError(UnusableResponseError):
     """Raised when Ollama stops generating because the token budget ran out.
 
     Exists so a truncated answer becomes a VISIBLE seat failure rather than a
     plausible-looking partial draft that gets critiqued and scored as if complete.
+    Its message is an ``empty_response`` so that, as the middle hop of a chain, the
+    seat hands over to its next hop at once instead of after a paid retry.
     """
 
 
@@ -139,8 +146,9 @@ class OllamaProvider(OpenRouterProvider):
     def _get_headers(self) -> dict[str, str]:
         """Build request headers (plain OpenAI bearer auth; no OpenRouter extras)."""
         if not self._api_key:
+            # Worded as an authentication failure so the seat fails over at once.
             raise ValueError(
-                "Ollama API key not configured. "
+                "Ollama authentication failed: OLLAMA_API_KEY is not set. "
                 "Set the OLLAMA_API_KEY environment variable or pass api_key. "
                 "Create a key at https://ollama.com/settings/keys."
             )
@@ -181,10 +189,11 @@ class OllamaProvider(OpenRouterProvider):
         # responses are async iterators whose finish_reason is not knowable here.
         if isinstance(response, GenerateResponse) and response.finish_reason == "length":
             raise OllamaOutputTruncatedError(
-                f"Ollama stopped at the token ceiling (finish_reason='length') for model "
-                f"{response.model or request.model or self._default_model!r}; the draft is "
-                f"incomplete. Raise --max-tokens (24000 is the standing default for "
-                f"structured subagents) or shorten the task."
+                f"empty_response: Ollama stopped at the token ceiling (finish_reason='length') "
+                f"for model {response.model or request.model or self._default_model!r}; the "
+                f"draft is incomplete. Raise --max-tokens (24000 is the standing default for "
+                f"structured subagents) or shorten the task.",
+                response=response,
             )
         return response
 

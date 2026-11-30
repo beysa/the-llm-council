@@ -501,6 +501,19 @@ def ensure_text_response(response: GenerateResponse, *, provider: str, phase: st
     )
 
 
+class UnusableResponseError(RuntimeError):
+    """An adapter refused a response it received, and was billed for.
+
+    ``response`` keeps that response so the run still counts its tokens, the call and
+    the model that produced it; otherwise a refused 24,000-token answer would vanish
+    from usage, call counts and ``provider_attempts``.
+    """
+
+    def __init__(self, message: str, *, response: GenerateResponse | None = None) -> None:
+        super().__init__(message)
+        self.response = response
+
+
 class DoctorResult(BaseModel):
     """Health check result for providers."""
 

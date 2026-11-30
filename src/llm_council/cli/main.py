@@ -53,7 +53,12 @@ from llm_council.evaluation import (
     run_eval_comparison,
     run_eval_dataset,
 )
-from llm_council.protocol.types import FILE_STATUS_INCLUDED, ReasoningProfile, RuntimeProfile
+from llm_council.protocol.types import (
+    FILE_STATUS_INCLUDED,
+    ReasoningProfile,
+    RuntimeProfile,
+    check_model_count,
+)
 from llm_council.providers.concurrency import provider_call_slot
 from llm_council.storage.artifacts import ArtifactStore
 
@@ -291,16 +296,54 @@ def _default_providers_for(config_defaults: dict[str, Any], subagent: str) -> li
 
     An entry that is not a non-empty list of names is ignored.
     """
-    by_subagent = config_defaults.get("providers_by_subagent")
-    listed = by_subagent.get(subagent) if isinstance(by_subagent, dict) else None
-    if (
-        isinstance(listed, list)
-        and listed
-        and all(isinstance(name, str) and name.strip() for name in listed)
-    ):
-        return [name.strip() for name in listed]
+    listed = _providers_by_subagent(config_defaults).get(subagent)
+    if listed:
+        return listed
     providers: list[str] = config_defaults.get("providers", ["openrouter"])
     return providers
+
+
+def _providers_by_subagent(config_defaults: dict[str, Any]) -> dict[str, list[str]]:
+    """``defaults.providers_by_subagent`` without its malformed entries.
+
+    A run hands this to the council, so a router's follow-up and every eval case get
+    their own subagent's list too; an explicit provider list replaces it with ``{}``.
+    """
+    by_subagent = config_defaults.get("providers_by_subagent")
+    if not isinstance(by_subagent, dict):
+        return {}
+    return {
+        str(subagent): [name.strip() for name in listed]
+        for subagent, listed in by_subagent.items()
+        if _is_provider_list(listed)
+    }
+
+
+def _is_provider_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(name, str) and name.strip() for name in value)
+    )
+
+
+def _providers_by_subagent_problems(by_subagent: Any) -> list[str]:
+    """One line for each entry of ``defaults.providers_by_subagent`` that no run uses."""
+    from llm_council.subagents import list_subagents
+
+    prefix = "defaults.providers_by_subagent"
+    if not isinstance(by_subagent, dict):
+        return [f"{prefix}: not a mapping of subagent names to provider lists; ignored"]
+    known = set(list_subagents()) - set(AGENT_ALIASES)
+    problems: list[str] = []
+    for name, listed in by_subagent.items():
+        if name in AGENT_ALIASES:
+            problems.append(f"{prefix}.{name}: an alias; runs look up '{AGENT_ALIASES[name][0]}'")
+        elif name not in known:
+            problems.append(f"{prefix}.{name}: no such subagent; ignored")
+        elif not _is_provider_list(listed):
+            problems.append(f"{prefix}.{name}: not a list of provider names; ignored")
+    return problems
 
 
 def _load_provider_configs() -> dict[str, dict[str, Any]]:
@@ -1286,6 +1329,8 @@ def run(
     enable_degradation = config_defaults.get("enable_degradation", True)
 
     model_list = _parse_models(models, provider_list)
+    # Before the dry run returns, so it never prints a plan the real run would reject.
+    check_model_count(provider_list, model_list)
 
     custom_schema = None
     if schema_file:
@@ -1377,6 +1422,7 @@ def run(
             follow_router=route,
             provider_configs=_load_provider_configs(),
             fallback_providers=_load_fallback_providers(),
+            providers_by_subagent={} if providers else _providers_by_subagent(config_defaults),
         )
 
         council = Council(config=config)
@@ -1893,6 +1939,7 @@ def evaluate(
             max_retries_override=max_retries,
             runtime_profile=runtime_profile,
             reasoning_profile=reasoning_profile,
+            providers_by_subagent={} if providers else _providers_by_subagent(config_defaults),
         )
         report = asyncio.run(
             run_eval_dataset(
@@ -2005,6 +2052,9 @@ def evaluate_compare(
             max_retries_override=max_retries,
             runtime_profile=runtime_profile,
             reasoning_profile=reasoning_profile,
+            providers_by_subagent={} if providers else _providers_by_subagent(config_defaults),
+            # A variant may replace the providers; each merged variant is checked instead.
+            defer_model_check=True,
         )
         report = asyncio.run(
             run_eval_comparison(
@@ -2038,8 +2088,14 @@ def _build_eval_base_config(
     max_retries_override: int | None = None,
     runtime_profile: RuntimeProfile = RuntimeProfile.DEFAULT,
     reasoning_profile: ReasoningProfile = ReasoningProfile.DEFAULT,
+    providers_by_subagent: dict[str, list[str]] | None = None,
+    defer_model_check: bool = False,
 ) -> CouncilConfig:
-    """Build the shared CouncilConfig used by eval commands."""
+    """Build the shared CouncilConfig used by eval commands.
+
+    ``defer_model_check`` leaves the model pairing to ``_merge_variant_config``, for
+    eval-compare, where a variant may replace the providers the models pair with.
+    """
 
     from llm_council.protocol.types import CouncilConfig
 
@@ -2054,9 +2110,9 @@ def _build_eval_base_config(
     )
     enable_degradation = config_defaults.get("enable_degradation", True)
 
-    return CouncilConfig(
+    config = CouncilConfig(
         providers=provider_list,
-        models=model_list,
+        models=None if defer_model_check else model_list,
         timeout=effective_timeout,
         max_retries=max_retries,
         enable_artifact_store=True,
@@ -2066,7 +2122,11 @@ def _build_eval_base_config(
         reasoning_profile=reasoning_profile,
         provider_configs=_load_provider_configs(),
         fallback_providers=_load_fallback_providers(),
+        providers_by_subagent=providers_by_subagent or {},
     )
+    if defer_model_check:
+        return config.model_copy(update={"models": model_list})
+    return config
 
 
 def _emit_eval_report(
@@ -2440,7 +2500,6 @@ defaults:
     - openrouter
   timeout: 120
   max_retries: 3
-  summary_tier: actions
 """
         config_file.write_text(default_config)
         console.print(f"[green]Created configuration at {config_file}[/green]")
@@ -2483,6 +2542,11 @@ defaults:
                 if key not in read_defaults:
                     # Text, not markup: the key is the user's own text.
                     line = f"defaults.{key}: not read by this version"
+                    console.print(Text(line, style="yellow"))
+            # A misspelt or alias subagent key is accepted too, and never applies.
+            by_subagent = config_data.get("defaults", {}).get("providers_by_subagent")
+            if by_subagent is not None:
+                for line in _providers_by_subagent_problems(by_subagent):
                     console.print(Text(line, style="yellow"))
         except yaml.YAMLError as e:
             console.print(f"[red]Error:[/red] Invalid YAML: {e}")

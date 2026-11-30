@@ -68,6 +68,7 @@ from llm_council.providers.base import (
     ProviderAdapter,
     ReasoningConfig,
     StructuredOutputConfig,
+    UnusableResponseError,
     classify_error,
     ensure_text_response,
 )
@@ -104,6 +105,45 @@ def runtime_identity() -> dict[str, str]:
         "package_path": str(Path(__file__).resolve().parents[1]),
         "entrypoint": str(Path(sys.argv[0]).absolute()),
     }
+
+
+# A subagent's provider preferences name API providers; the CLI seats run the same
+# vendors' models, so a preference for "anthropic" or "openai" covers them too.
+_PREFERENCE_IDENTITIES: dict[str, frozenset[str]] = {
+    "anthropic": frozenset({"anthropic", "claude", "claude-code"}),
+    "openai": frozenset({"openai", "codex", "codex-cli"}),
+}
+
+
+def _seat_reasoning_of(adapter: object) -> Mapping[str, Any] | None:
+    """The reasoning object an OpenRouter seat adapter is configured with, if any."""
+    value = getattr(adapter, "seat_reasoning", None)
+    return value if isinstance(value, Mapping) else None
+
+
+def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
+    """Move a structured-output schema into the prompt, for an adapter that cannot enforce it.
+
+    A seat that supports structured output gets a prompt without the schema; its
+    failover hop may not support it, and would otherwise never see the schema.
+    """
+    if request.structured_output is None:
+        return request
+    note = (
+        "Structured output is not enforced for this provider. Return ONLY JSON that "
+        "matches this schema:\n" + json.dumps(dict(request.structured_output.json_schema), indent=2)
+    )
+    messages = list(request.messages or [])
+    if messages and messages[-1].role == "user" and isinstance(messages[-1].content, str):
+        messages[-1] = messages[-1].model_copy(
+            update={"content": f"{messages[-1].content}\n\n{note}"}
+        )
+    elif messages:
+        messages.append(Message(role="user", content=note))
+    else:
+        prompt = f"{request.prompt or ''}\n\n{note}"
+        return request.model_copy(update={"structured_output": None, "prompt": prompt})
+    return request.model_copy(update={"structured_output": None, "messages": messages})
 
 
 _CHUNKING_CONTEXT_CHAR_THRESHOLD = 60_000
@@ -1698,7 +1738,9 @@ class Orchestrator:
         # failover to a different provider must re-compile from this, never from the
         # already-compiled copy.
         base_request = request
-        compiled = compile_request_for_provider(provider_name, request)
+        compiled = compile_request_for_provider(
+            provider_name, request, seat_reasoning=_seat_reasoning_of(adapter)
+        )
         self._record_request_compilation(
             phase=phase,
             provider_name=provider_name,
@@ -1847,7 +1889,7 @@ class Orchestrator:
                         cleanup_incomplete = True
                         if self._execution_plan is not None:
                             self._execution_plan["cleanup_incomplete"] = True
-                        self._provider_init_errors[provider_name] = (
+                        self._provider_init_errors[seat] = (
                             f"{self._format_exception_chain(attempt_error)}; "
                             f"provider cleanup incomplete: {self._format_exception_chain(cleanup_error)}"
                         )
@@ -1872,6 +1914,11 @@ class Orchestrator:
                     usage=response.usage,
                 )
                 ensure_text_response(response, provider=provider_name, phase=phase or "call")
+                if response.finish_reason == "length" and self._execution_plan is not None:
+                    self._execution_plan.setdefault("warnings", []).append(
+                        f"{provider_name} {phase_label} answer stopped at the token ceiling "
+                        "(finish_reason=length) and is cut off"
+                    )
                 attempt_record["status"] = "completed"
                 # Every draft, critique and synthesis enters the run here, before it is
                 # stored or handed to the next stage: the claude seat knows the account's
@@ -1886,9 +1933,13 @@ class Orchestrator:
             except Exception as exc:
                 attempt_record["status"] = "failed"
                 attempt_record["error_type"] = type(exc).__name__
+                if isinstance(exc, UnusableResponseError) and exc.response is not None:
+                    # The adapter refused an answer it was billed for: count it all the same.
+                    attempt_record["adapter_reported_model"] = exc.response.model
+                    self._record_usage(provider_name, exc.response.usage)
                 error_detail = self._format_exception_chain(exc)
                 if cleanup_incomplete:
-                    self._provider_init_errors[provider_name] = (
+                    self._provider_init_errors[seat] = (
                         f"{error_detail}; provider cleanup incomplete"
                     )
                     raise
@@ -1939,7 +1990,7 @@ class Orchestrator:
                     )
 
                     if decision.action == DegradationAction.ABORT:
-                        self._provider_init_errors[provider_name] = (
+                        self._provider_init_errors[seat] = (
                             f"{error_detail} | degraded: {decision.reason}"
                         )
                         raise RuntimeError(f"Provider call aborted: {decision.reason}") from exc
@@ -1973,6 +2024,11 @@ class Orchestrator:
                             failover_request = base_request.model_copy(
                                 update={"model": self._failover_model_for(provider_name)}
                             )
+                            if (
+                                failover_request.structured_output is not None
+                                and not await adapter.supports("structured_output")
+                            ):
+                                failover_request = _inline_structured_output(failover_request)
                             # So would every attempt record from here on: they name the
                             # model the failover is asked for, not the seat's.
                             requested_model = failover_request.model
@@ -1987,7 +2043,11 @@ class Orchestrator:
                                 reason=decision.reason,
                                 error=error_detail,
                             )
-                            compiled = compile_request_for_provider(provider_name, failover_request)
+                            compiled = compile_request_for_provider(
+                                provider_name,
+                                failover_request,
+                                seat_reasoning=_seat_reasoning_of(adapter),
+                            )
                             self._record_request_compilation(
                                 phase=phase,
                                 provider_name=provider_name,
@@ -1999,7 +2059,9 @@ class Orchestrator:
                             )
                             continue
 
-                self._provider_init_errors[provider_name] = error_detail
+                # Under the seat, not the hop: a hop may also be a seat of this run, and
+                # that seat did not fail.
+                self._provider_init_errors[seat] = error_detail
                 raise
 
     def _prepare_run(self, subagent: str) -> None:
@@ -2110,6 +2172,14 @@ class Orchestrator:
             ),
             "evidence_items": 0,
         }
+        dropped = [
+            name for name in self._candidate_provider_names() if name not in self._provider_names
+        ]
+        if dropped:
+            self._execution_plan.setdefault("warnings", []).append(
+                f"{subagent} provider preferences dropped {', '.join(dropped)}; "
+                f"the run uses {', '.join(self._provider_names)}"
+            )
         self._prepare_reference_context()
         self._execution_plan["preflight_estimate"] = self._build_preflight_estimate()
 
@@ -2186,10 +2256,13 @@ class Orchestrator:
         matched: list[str] = []
         seen: set[str] = set()
         for preferred_provider in preferences:
+            identities = _PREFERENCE_IDENTITIES.get(
+                preferred_provider, frozenset({preferred_provider})
+            )
             for provider_name in candidates:
                 if provider_name in seen:
                     continue
-                if self._provider_identity(provider_name) == preferred_provider:
+                if self._provider_identity(provider_name) in identities:
                     matched.append(provider_name)
                     seen.add(provider_name)
         return matched
