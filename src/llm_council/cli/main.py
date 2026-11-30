@@ -278,6 +278,31 @@ def _load_config_defaults() -> dict[str, Any]:
     return defaults if isinstance(defaults, dict) else {}
 
 
+def _default_providers_for(config_defaults: dict[str, Any], subagent: str) -> list[str]:
+    """The providers of a run without ``--providers``: the subagent's own list, if any.
+
+    ``defaults.providers_by_subagent`` maps a subagent to a provider list that replaces
+    ``defaults.providers`` for it, for example a research seat in place of a code seat::
+
+        defaults:
+          providers: [claude, codex, google/gemini-4-carbon, opencode-kimi, opencode-qwen]
+          providers_by_subagent:
+            researcher: [claude, codex, google/gemini-4-carbon, opencode-kimi, perplexity/sonar-pro]
+
+    An entry that is not a non-empty list of names is ignored.
+    """
+    by_subagent = config_defaults.get("providers_by_subagent")
+    listed = by_subagent.get(subagent) if isinstance(by_subagent, dict) else None
+    if (
+        isinstance(listed, list)
+        and listed
+        and all(isinstance(name, str) and name.strip() for name in listed)
+    ):
+        return [name.strip() for name in listed]
+    providers: list[str] = config_defaults.get("providers", ["openrouter"])
+    return providers
+
+
 def _load_provider_configs() -> dict[str, dict[str, Any]]:
     """Extract per-provider configs from config file.
 
@@ -1251,7 +1276,7 @@ def run(
     if providers:
         provider_list = [p.strip() for p in providers.split(",")]
     else:
-        provider_list = config_defaults.get("providers", ["openrouter"])
+        provider_list = _default_providers_for(config_defaults, resolved_agent)
 
     # Get timeout (CLI > config > default)
     effective_timeout = timeout if timeout is not None else config_defaults.get("timeout", 120)
@@ -2448,6 +2473,7 @@ defaults:
             # name it. The read keys are the config_defaults.get(...) calls in this module.
             read_defaults = {
                 "providers",
+                "providers_by_subagent",
                 "timeout",
                 "max_retries",
                 "enable_degradation",

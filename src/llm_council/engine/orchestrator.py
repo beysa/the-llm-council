@@ -1716,9 +1716,13 @@ class Orchestrator:
                     if isinstance(value := identity.get(key), (str, type(None)))
                 }
 
-        # One failover per call. Without this a flapping fallback could ping-pong
-        # forever inside the retry loop.
-        failover_used = False
+        # A failover may fail over in turn along the fallbacks map, which makes a
+        # priority chain such as opencode-kimi -> ollama-kimi -> moonshotai/kimi-k3.1-pro.
+        # Each provider serves at most once per call: without that a flapping or cyclic
+        # map could ping-pong forever inside the retry loop. Every hop is reported
+        # under the seat the caller asked for.
+        seat, seat_model = provider_name, resolved_model
+        tried_providers = {provider_name}
         attempt_number = 0
         while True:
             attempt_number += 1
@@ -1943,7 +1947,10 @@ class Orchestrator:
                         if decision.retry_delay_ms > 0:
                             await asyncio.sleep(decision.retry_delay_ms / 1000.0)
                         continue
-                    if decision.action == DegradationAction.FALLBACK and not failover_used:
+                    if (
+                        decision.action == DegradationAction.FALLBACK
+                        and decision.fallback_provider not in tried_providers
+                    ):
                         # The policy has been able to emit FALLBACK since it was
                         # written, but nothing ever acted on it, so the decision was
                         # recorded in the report and then dropped. This is where a
@@ -1953,11 +1960,11 @@ class Orchestrator:
                             fallback_name=decision.fallback_provider,
                             phase=phase_label,
                             reason=decision.reason,
+                            seat=seat,
                         )
                         if swapped is not None:
-                            failover_used = True
-                            seat, seat_model = provider_name, resolved_model
                             provider_name, adapter = swapped
+                            tried_providers.add(provider_name)
                             # The request still carries the DEAD seat's model id
                             # (set from _model_override at build time). Left alone,
                             # an OpenRouter failover is asked for e.g.
@@ -2393,8 +2400,13 @@ class Orchestrator:
         fallback_name: str | None,
         phase: str,
         reason: str,
+        seat: str | None = None,
     ) -> tuple[str, ProviderAdapter] | None:
         """Instantiate the configured failover for a dead seat.
+
+        ``failed_provider`` is the provider that just failed: the seat itself, or an
+        earlier failover in a chain. ``seat`` is the provider the caller asked for,
+        under which the work is credited; it defaults to ``failed_provider``.
 
         Returns ``(name, adapter)`` on success, or ``None`` when there is no usable
         fallback — in which case the caller re-raises and the seat is lost, exactly
@@ -2428,8 +2440,9 @@ class Orchestrator:
             return None
 
         # Remember the swap so artifacts get attributed to the provider that
-        # actually did the work, not to the seat that died.
-        self._effective_providers[f"{phase}:{failed_provider}"] = fallback_name
+        # actually did the work, not to the seat that died. Keyed by the seat, because
+        # callers look the seat up; in a chain the last hop that ran wins.
+        self._effective_providers[f"{phase}:{seat or failed_provider}"] = fallback_name
 
         logger.warning(
             "Failing over %s -> %s in %s (%s)", failed_provider, fallback_name, phase, reason
