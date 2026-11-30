@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import time
 from typing import TYPE_CHECKING, ClassVar
 
@@ -99,6 +100,11 @@ if TYPE_CHECKING:
 # Bodies are typically short JSON error objects; 500 chars keeps the message readable
 # in logs/degradation reports while still capturing the actual rejection reason.
 _ERROR_BODY_MAX_CHARS = 500
+
+# A spent allowance: "you (<user>) have reached your monthly usage limit, add usage
+# credits: ..." with HTTP 429 and no Retry-After. It does not come back within a retry
+# backoff, so generate() words it to classify as billing and the seat fails over at once.
+_USAGE_LIMIT_PATTERN = re.compile(r"reached your [a-z -]*usage limit", re.IGNORECASE)
 
 
 class OllamaOutputTruncatedError(UnusableResponseError):
@@ -175,8 +181,14 @@ class OllamaProvider(OpenRouterProvider):
             response = await super().generate(request)
         except httpx.HTTPStatusError as exc:
             body_text = exc.response.text[:_ERROR_BODY_MAX_CHARS]
+            message = f"{exc}\nResponse body: {body_text}"
+            if _USAGE_LIMIT_PATTERN.search(body_text):
+                message = (
+                    "Ollama Cloud usage limit reached: the plan does not include more usage "
+                    f"until the limit resets or credits are added. {message}"
+                )
             raise httpx.HTTPStatusError(
-                f"{exc}\nResponse body: {body_text}",
+                message,
                 request=exc.request,
                 response=exc.response,
             ) from exc

@@ -3,6 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from llm_council.engine.degradation import DegradationAction, DegradationPolicy
 from llm_council.engine.orchestrator import Orchestrator
 from llm_council.protocol.types import CouncilConfig
 from llm_council.providers.base import (
@@ -295,3 +296,72 @@ async def test_complete_response_passes_through(
 
     assert isinstance(result, GenerateResponse)
     assert result.text == "a whole answer"
+
+
+# A spent allowance as Ollama Cloud answered it on 2026-11-30 (account name and request ref
+# replaced). It came with HTTP 429 and no Retry-After header.
+_MONTHLY_LIMIT_BODY = (
+    '{"error":{"message":"you (someone) have reached your monthly usage limit, add usage '
+    'credits: https://ollama.com/settings (ref: 00000000-0000-0000-0000-000000000000)",'
+    '"type":"api_error","param":null,"code":null}}'
+)
+# Synthetic: the same sentence for a legacy plan's weekly cap (that wording was not captured).
+_WEEKLY_LIMIT_BODY = _MONTHLY_LIMIT_BODY.replace("monthly", "weekly")
+# Synthetic: a short throttle that a backoff can outlast.
+_THROTTLE_BODY = '{"error":{"message":"too many concurrent requests","type":"api_error"}}'
+
+
+def _status_error(status: int, body: str) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://ollama.com/v1/chat/completions")
+    response = httpx.Response(status, text=body, request=request)
+    return httpx.HTTPStatusError(
+        f"Client error '{status} Too Many Requests' for url '{request.url}'",
+        request=request,
+        response=response,
+    )
+
+
+async def _failure(
+    monkeypatch: pytest.MonkeyPatch, error: httpx.HTTPStatusError
+) -> httpx.HTTPStatusError:
+    """What OllamaProvider.generate raises when the HTTP call fails with `error`."""
+
+    async def fake_generate(self: object, request: GenerateRequest) -> GenerateResponse:
+        raise error
+
+    monkeypatch.setattr(OpenRouterProvider, "generate", fake_generate)
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        await OllamaProvider(api_key="sk-test").generate(
+            GenerateRequest(messages=[Message(role="user", content="hi")])
+        )
+    return excinfo.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body", [_MONTHLY_LIMIT_BODY, _WEEKLY_LIMIT_BODY], ids=["monthly", "weekly"]
+)
+async def test_spent_allowance_fails_over_without_retries(
+    body: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spent allowance does not come back within a retry backoff: fail over at once."""
+
+    error = await _failure(monkeypatch, _status_error(429, body))
+
+    assert classify_error(str(error)) == ErrorType.BILLING
+    assert "usage limit, add usage credits" in str(error)  # the reason stays in the report
+    policy = DegradationPolicy(fallback_providers={"ollama-kimi": "moonshotai/kimi-k3.1-pro"})
+    decision = policy.decide("ollama-kimi", error, "draft", remaining_providers=4)
+    assert decision.action == DegradationAction.FALLBACK
+
+
+@pytest.mark.asyncio
+async def test_transient_429_keeps_its_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a spent allowance skips the retries; a throttle is still retried."""
+
+    error = await _failure(monkeypatch, _status_error(429, _THROTTLE_BODY))
+
+    assert classify_error(str(error)) == ErrorType.RATE_LIMIT
+    policy = DegradationPolicy(fallback_providers={"ollama-kimi": "moonshotai/kimi-k3.1-pro"})
+    decision = policy.decide("ollama-kimi", error, "draft", remaining_providers=4)
+    assert decision.action == DegradationAction.RETRY
