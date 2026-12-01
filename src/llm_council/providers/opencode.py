@@ -66,8 +66,10 @@ from llm_council.providers.base import (
     GenerateResponse,
     ProviderCapabilities,
     UnusableResponseError,
+    cut_answer_is_unusable,
+    stopped_at_token_ceiling,
 )
-from llm_council.providers.openrouter import OpenRouterProvider, _cut_answer_is_unusable
+from llm_council.providers.openrouter import OpenRouterProvider
 from llm_council.providers.quota_watch import spent_reason
 
 if TYPE_CHECKING:
@@ -81,12 +83,16 @@ _ERROR_BODY_MAX_CHARS = 500
 # Council subagents ask for low, medium, high or none; several Go models accept a
 # different set and may reject the rest. Each model's set comes from Go's model list
 # (https://opencode.ai/inference/go/v1/models, capabilities.reasoning.effort) as of
-# 2026-11-30. A model not listed here gets the requested effort unchanged.
+# 2026-11-30, plus medium for the two seat models: Go answered a raw medium with HTTP 200
+# on both (2026-11-30 19:57), so it goes out as asked instead of being raised to high,
+# which spends the shared allowance faster. none was never sent to Go: the shallowest
+# listed level stands in for it. A model not listed here gets the requested effort
+# unchanged.
 _EFFORT_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
 _MODEL_EFFORTS: dict[str, tuple[str, ...]] = {
-    "kimi-k3.1-pro": ("low", "high", "max"),
+    "kimi-k3.1-pro": ("low", "medium", "high", "max"),
     "kimi-k3": ("max",),
-    "qwen4-max": ("low", "high", "xhigh"),
+    "qwen4-max": ("low", "medium", "high", "xhigh"),
 }
 
 # Go's usage meters, by the names its usage endpoint gives them.
@@ -273,14 +279,15 @@ class OpenCodeGoProvider(OpenRouterProvider):
 
         if (
             isinstance(response, GenerateResponse)
-            and response.finish_reason == "length"
-            and _cut_answer_is_unusable(request, response)
+            and stopped_at_token_ceiling(response.finish_reason)
+            and cut_answer_is_unusable(request, response)
         ):
             model = response.model or request.model or self._default_model
             raise UnusableResponseError(
                 f"empty_response: OpenCode Go model {model} stopped at the token ceiling "
-                "(finish_reason=length) before the answer was complete. Raise --max-tokens "
-                "(24000 is the standing default for structured subagents) or shorten the task.",
+                f"(finish_reason={response.finish_reason}) before the answer was complete. "
+                "Raise --max-tokens (24000 is the standing default for structured subagents) "
+                "or shorten the task.",
                 response=response,
             )
         return response

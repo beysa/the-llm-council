@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
@@ -512,6 +513,59 @@ class UnusableResponseError(RuntimeError):
     def __init__(self, message: str, *, response: GenerateResponse | None = None) -> None:
         super().__init__(message)
         self.response = response
+
+
+# How providers say an answer reached its token ceiling: OpenAI-style APIs ``length``,
+# Anthropic and Vertex ``max_tokens``, Gemini ``MAX_TOKENS`` or ``FinishReason.MAX_TOKENS``.
+_TOKEN_CEILING_FINISH_REASONS = frozenset({"length", "max_tokens"})
+
+
+def stopped_at_token_ceiling(finish_reason: str | None) -> bool:
+    """Did the provider stop because the answer reached its token ceiling?"""
+    reason = (finish_reason or "").strip().lower().rsplit(".", 1)[-1]
+    return reason in _TOKEN_CEILING_FINISH_REASONS
+
+
+def is_one_complete_json_object(text: str | None) -> bool:
+    """True when ``text`` is one complete JSON object, alone or inside one code fence.
+
+    A cut-off answer can still contain a complete object, such as a JSON example early
+    in a Markdown draft, so only an answer that is nothing but the object passes.
+    """
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[1].strip() if "\n" in cleaned else ""
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3].strip()
+    try:
+        return isinstance(json.loads(cleaned), dict)
+    except (ValueError, RecursionError):  # deep nesting raises RecursionError, not ValueError
+        return False
+
+
+def owes_json(request: GenerateRequest) -> bool:
+    """Does the request owe one JSON object, enforced by the API or asked for in the prompt?
+
+    The orchestrator marks a request whose prompt carries the schema, for an adapter
+    that cannot enforce one, with ``metadata={"answer_format": "json"}``.
+    """
+    return (
+        request.structured_output is not None
+        or request.response_format is not None
+        or (request.metadata or {}).get("answer_format") == "json"
+    )
+
+
+def cut_answer_is_unusable(request: GenerateRequest, response: GenerateResponse) -> bool:
+    """Is an answer that stopped at the token ceiling unusable?
+
+    It is when nothing was answered, or when the request owed one JSON object and it
+    never closed. Any other cut answer is still the seat's answer: every adapter returns
+    it, and the orchestrator names it and marks the run degraded (owner, 2026-12-01).
+    """
+    if not (response.text or "").strip():
+        return True
+    return owes_json(request) and not is_one_complete_json_object(response.text)
 
 
 class DoctorResult(BaseModel):

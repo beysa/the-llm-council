@@ -127,6 +127,13 @@ def _plain() -> GenerateRequest:
     return GenerateRequest(prompt="Synthetic test", max_tokens=24000)
 
 
+def _prompt_json() -> GenerateRequest:
+    """The schema rides in the prompt, as in an inline-schema synthesis retry."""
+    return GenerateRequest(
+        prompt="Synthetic test", max_tokens=24000, metadata={"answer_format": "json"}
+    )
+
+
 def _finished(content: str | None, finish_reason: str = "length") -> dict[str, Any]:
     return {
         "id": "gen-synthetic",
@@ -157,7 +164,7 @@ async def _generate(provider: OpenRouterProvider, request: GenerateRequest, raw:
 
 
 REQUESTS = pytest.mark.parametrize(
-    "make_request", [_structured, _plain], ids=["structured", "plain"]
+    "make_request", [_structured, _plain, _prompt_json], ids=["structured", "plain", "prompt-json"]
 )
 
 
@@ -200,6 +207,19 @@ async def test_seat_rejects_a_structured_answer_cut_at_the_ceiling(monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("content", CUT_OFF)
+async def test_seat_rejects_a_prompt_json_answer_cut_at_the_ceiling(monkeypatch, content) -> None:
+    """The schema rode in the prompt, so the object was owed all the same."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
+    seat = create_openrouter_for_model(SEAT)
+
+    with pytest.raises(RuntimeError) as caught:
+        await _generate(seat, _prompt_json(), _finished(content))
+
+    _assert_refused(caught)
+
+
+@pytest.mark.asyncio
 @REQUESTS
 @pytest.mark.parametrize("content", [None, "", "  \n"])
 async def test_seat_rejects_an_empty_answer_cut_at_the_ceiling(
@@ -229,17 +249,40 @@ async def test_seat_returns_a_free_text_answer_cut_at_the_ceiling(monkeypatch, c
     assert response.finish_reason == "length"
 
 
-def test_reasoning_profile_off_sends_no_seat_reasoning() -> None:
+NO_REASONING = pytest.mark.parametrize(
+    "requested",
+    [ReasoningConfig(enabled=False), ReasoningConfig(enabled=True, effort="none")],
+    ids=["profile-off", "effort-none"],
+)
+
+
+@NO_REASONING
+def test_a_run_asking_for_no_reasoning_lowers_the_seat_to_its_floor(
+    requested: ReasoningConfig,
+) -> None:
+    """Dropping the seat's object let Carbon think at its own default depth, the
+    2026-11-23 trap, so ``off`` thought deeper than ``light``. The seat sends its
+    shallowest effort instead."""
     seat = _seat_from_config({"effort": "medium"})
-    off = ReasoningConfig(enabled=False)
 
     for request in (
-        GenerateRequest(prompt="Synthetic test", reasoning=off),
-        _structured(reasoning=off),
+        GenerateRequest(prompt="Synthetic test", reasoning=requested),
+        _structured(reasoning=requested),
     ):
         body = seat._build_request_body(request)
-        assert "reasoning" not in body
+        assert body.get("reasoning") == {"effort": "low"}
         assert "reasoning_effort" not in body
+
+
+@NO_REASONING
+def test_a_seat_configured_without_an_effort_keeps_its_object(
+    requested: ReasoningConfig,
+) -> None:
+    seat = _seat_from_config({"max_tokens": 8000})
+
+    body = seat._build_request_body(GenerateRequest(prompt="Synthetic test", reasoning=requested))
+
+    assert body.get("reasoning") == {"max_tokens": 8000}
 
 
 def test_a_lower_requested_effort_lowers_the_seat_reasoning() -> None:
@@ -256,8 +299,13 @@ def test_a_lower_requested_effort_lowers_the_seat_reasoning() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_structured_light_request_sends_and_records_the_lowered_seat_reasoning(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "requested",
+    [ReasoningConfig(enabled=True, effort="low"), ReasoningConfig(enabled=False)],
+    ids=["light", "off"],
+)
+async def test_a_structured_request_sends_and_records_the_lowered_seat_reasoning(
+    monkeypatch, requested: ReasoningConfig
 ) -> None:
     """The compiled request keeps the run's reasoning for the seat, and the run records
     what the seat really sent instead of claiming the reasoning was dropped."""
@@ -284,7 +332,7 @@ async def test_a_structured_light_request_sends_and_records_the_lowered_seat_rea
             await runner._call_provider(
                 SEAT,
                 seat,
-                _structured(reasoning=ReasoningConfig(enabled=True, effort="low")),
+                _structured(reasoning=requested),
                 phase="synthesis",
             )
 

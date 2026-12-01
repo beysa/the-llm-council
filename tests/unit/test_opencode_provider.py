@@ -181,11 +181,14 @@ def test_a_missing_key_is_an_authentication_failure(monkeypatch: pytest.MonkeyPa
 @pytest.mark.parametrize(
     ("model", "requested", "sent"),
     [
-        ("kimi-k3.1-pro", "medium", "high"),
+        # Go accepted a raw medium on both seat models (2026-11-30 19:57): sent as asked,
+        # not raised to high, which spent the shared allowance faster.
+        ("kimi-k3.1-pro", "medium", "medium"),
+        # none was never sent to Go: the shallowest listed level stands in for it.
         ("kimi-k3.1-pro", "none", "low"),
         ("kimi-k3.1-pro", "low", "low"),
         ("kimi-k3.1-pro", "high", "high"),
-        ("qwen4-max", "medium", "high"),
+        ("qwen4-max", "medium", "medium"),
         ("qwen4-max", "none", "low"),
         ("kimi-k3", "medium", "max"),
         ("glm-5.3", "medium", "medium"),
@@ -298,8 +301,10 @@ async def test_a_rejected_key_fails_over_as_auth() -> None:
     [
         ("", {}),
         ('{"half": "an ans', {"structured_output": SCHEMA}),
+        # Go seats have no structured output: synthesis carries the schema in the prompt.
+        ('{"half": "an ans', {"metadata": {"answer_format": "json"}}),
     ],
-    ids=["empty", "structured"],
+    ids=["empty", "structured", "prompt-json"],
 )
 async def test_an_unusable_answer_cut_at_the_ceiling_is_an_empty_response(
     text: str, kwargs: dict[str, object]

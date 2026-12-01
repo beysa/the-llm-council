@@ -203,6 +203,7 @@ def test_duplicate_provider_names_collapse_but_distinct_names_do_not() -> None:
     def resolve(providers: list[str], models: list[str]) -> dict[str, str]:
         orch = object.__new__(Orchestrator)
         orch._config = CouncilConfig(providers=providers, models=models)
+        orch._configured_provider_names = providers
         orch._provider_names = providers
         orch._subagent_config = {}
         orch._resolved_mode = None
@@ -221,27 +222,36 @@ def test_duplicate_provider_names_collapse_but_distinct_names_do_not() -> None:
     }
 
 
+# Ollama has no structured output, so a request that owes JSON carries it in the prompt.
+OWES_JSON = {"answer_format": "json"}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish_reason", ["length"])
+@pytest.mark.parametrize(
+    ("text", "metadata"),
+    [('{"half": "an ans', OWES_JSON), ("", None)],
+    ids=["owed-json", "empty"],
+)
 async def test_truncated_response_raises_instead_of_being_scored(
-    finish_reason: str, monkeypatch: pytest.MonkeyPatch
+    text: str, metadata: dict[str, str] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A response cut off at the token ceiling must fail loudly, not flow onward.
+    """An unusable response cut off at the token ceiling must fail loudly, not flow onward.
 
     Truncation arrives as a well-formed HTTP 200 carrying a partial answer, so
     without this guard the fragment is critiqued and scored as if the seat had
     finished. Flagged unanimously by a 2026-08-28 council of claude + gpt-5.6-sol
-    + deepseek-v4-pro reviewing this adapter.
+    + deepseek-v4-pro reviewing this adapter. Since 2026-12-01 (owner) a cut
+    free-text answer is kept instead, and the run reports it as degraded.
     """
 
     async def fake_generate(self: object, request: GenerateRequest) -> GenerateResponse:
-        return GenerateResponse(text="half an ans", finish_reason=finish_reason, model="kimi-k3")
+        return GenerateResponse(text=text, finish_reason="length", model="kimi-k3")
 
     monkeypatch.setattr(OpenRouterProvider, "generate", fake_generate)
 
     with pytest.raises(OllamaOutputTruncatedError) as excinfo:
         await OllamaProvider(api_key="sk-test").generate(
-            GenerateRequest(messages=[Message(role="user", content="hi")])
+            GenerateRequest(messages=[Message(role="user", content="hi")], metadata=metadata)
         )
 
     assert "finish_reason='length'" in str(excinfo.value)
@@ -253,16 +263,38 @@ async def test_a_truncated_answer_fails_over_at_once(monkeypatch: pytest.MonkeyP
     """As the middle hop of a chain, a cut answer must hand over now, not after a paid retry."""
 
     async def fake_generate(self: object, request: GenerateRequest) -> GenerateResponse:
-        return GenerateResponse(text="half an ans", finish_reason="length", model="kimi-k3")
+        return GenerateResponse(text='{"half": "an ans', finish_reason="length", model="kimi-k3")
 
     monkeypatch.setattr(OpenRouterProvider, "generate", fake_generate)
 
     with pytest.raises(OllamaOutputTruncatedError) as excinfo:
         await OllamaProvider(api_key="sk-test").generate(
-            GenerateRequest(messages=[Message(role="user", content="hi")])
+            GenerateRequest(messages=[Message(role="user", content="hi")], metadata=OWES_JSON)
         )
 
     assert classify_error(str(excinfo.value)) is ErrorType.EMPTY_RESPONSE
+
+
+@pytest.mark.asyncio
+async def test_a_free_text_answer_cut_at_the_ceiling_is_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner's rule for every adapter (2026-12-01): a cut prose answer is kept, and
+    the run reports it as degraded. Failing over sent it to paid OpenRouter, where the
+    same model at the same ceiling cuts again."""
+
+    async def fake_generate(self: object, request: GenerateRequest) -> GenerateResponse:
+        return GenerateResponse(text="half an ans", finish_reason="length", model="kimi-k3")
+
+    monkeypatch.setattr(OpenRouterProvider, "generate", fake_generate)
+
+    result = await OllamaProvider(api_key="sk-test").generate(
+        GenerateRequest(messages=[Message(role="user", content="hi")])
+    )
+
+    assert isinstance(result, GenerateResponse)
+    assert result.text == "half an ans"
+    assert result.finish_reason == "length"
 
 
 @pytest.mark.asyncio

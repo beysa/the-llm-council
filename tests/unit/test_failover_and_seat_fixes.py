@@ -1,11 +1,14 @@
-"""Fixes from the pre-push review of 2026-11-30.
+"""Fixes from the pre-push reviews of 2026-11-30.
 
 Cut answers, the accounting of refused answers, security-mode seat preferences,
-structured failovers and model-count checks.
+structured failovers and model-count checks. The second review and the owner's
+cut-answer rule (2026-12-01) add: a JSON answer the prompt asked for fails over when
+cut, a kept cut answer marks the run degraded, and --models pair with seats by name.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,7 +19,7 @@ from typer.testing import CliRunner
 
 from llm_council.cli.main import app
 from llm_council.council import Council
-from llm_council.engine.orchestrator import Orchestrator, OrchestratorConfig
+from llm_council.engine.orchestrator import CouncilResult, Orchestrator, OrchestratorConfig
 from llm_council.evaluation import (
     EvalCase,
     EvalDataset,
@@ -35,6 +38,7 @@ from llm_council.providers.base import (
     ProviderCapabilities,
     StructuredOutputConfig,
 )
+from llm_council.providers.opencode import OpenCodeKimiProvider
 from llm_council.providers.openrouter import create_openrouter_for_model
 
 SEAT = "google/gemini-4-carbon"
@@ -95,6 +99,150 @@ async def test_a_cut_answer_is_kept_and_named_in_the_warnings() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_kept_cut_answer_marks_the_run_degraded() -> None:
+    """The owner's rule (2026-12-01): a cut answer is kept, and the run says so in its
+    status and its degradation report, not only in a warning line."""
+    orchestrator = _orchestrator(["cutting"])
+    cut = Scripted(GenerateResponse(text="half an answer", finish_reason="length"))
+
+    await orchestrator._call_provider(
+        "cutting", cut, GenerateRequest(prompt="hi"), phase="critique"
+    )
+
+    plan = {
+        "required_phases": ["draft", "critique", "synthesis"],
+        "selected_providers": ["cutting"],
+        **(orchestrator._execution_plan or {}),
+    }
+    finished: dict[str, Any] = {"drafts": {"cutting": "a draft"}, "critique": "a critique"}
+    result = CouncilResult(success=True, execution_plan=plan, **finished)
+    control = CouncilResult(
+        success=True,
+        execution_plan={key: value for key, value in plan.items() if key != "cut_answers"},
+        **finished,
+    )
+
+    assert result.success is True
+    assert result.execution_status == "degraded"
+    assert (result.degradation_report or {}).get("cut_answers") == [
+        {"provider": "cutting", "phase": "critique", "finish_reason": "length"}
+    ]
+    assert control.execution_status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_complete_json_object_at_the_ceiling_is_not_called_cut() -> None:
+    """Reaching the ceiling just as the object closes leaves a whole answer."""
+    orchestrator = _orchestrator(["exact"])
+    exact = Scripted(GenerateResponse(text='{"verdict_field": "ok"}', finish_reason="length"))
+
+    await orchestrator._call_provider(
+        "exact", exact, GenerateRequest(prompt="hi"), phase="synthesis"
+    )
+
+    plan = orchestrator._execution_plan or {}
+    assert "cut_answers" not in plan
+    assert not any("token ceiling" in w for w in plan.get("warnings", [])), plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "finish_reason", ["length", "max_tokens", "MAX_TOKENS", "FinishReason.MAX_TOKENS"]
+)
+async def test_every_provider_spelling_of_a_token_cut_counts(finish_reason: str) -> None:
+    """OpenAI-style APIs say length, Anthropic and Vertex max_tokens, Gemini MAX_TOKENS."""
+    orchestrator = _orchestrator(["cutting"])
+    cut = Scripted(GenerateResponse(text="half an answer", finish_reason=finish_reason))
+
+    await orchestrator._call_provider("cutting", cut, GenerateRequest(prompt="hi"), phase="draft")
+
+    plan = orchestrator._execution_plan or {}
+    assert [entry["provider"] for entry in plan.get("cut_answers", [])] == ["cutting"]
+    assert any("cutting" in w and "token ceiling" in w for w in plan.get("warnings", [])), plan
+
+
+def _go_answer(content: str, finish_reason: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "model": "kimi-k3.1-pro",
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 24000, "total_tokens": 24003},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_json_answer_cut_at_the_ceiling_fails_over_at_once() -> None:
+    """A hop without structured output gets the schema in its prompt, so it owes the object
+    there too: a cut one goes on to the next hop instead of returning as the answer, which
+    left synthesis retrying the same seat for a paid, cut answer each time."""
+    orchestrator = _orchestrator(
+        ["codex"], {"codex": "opencode-kimi", "opencode-kimi": "ollama-kimi"}
+    )
+    sent: list[httpx.Request] = []
+
+    def go(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return _go_answer('{"verdict_field": "cut mid-obj', "length")
+
+    opencode = OpenCodeKimiProvider(
+        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(go))
+    )
+    ollama = Scripted(GenerateResponse(text='{"verdict_field": "ok"}'))
+    hops: dict[str, ProviderAdapter] = {"opencode-kimi": opencode, "ollama-kimi": ollama}
+    dead = MagicMock()
+    dead.generate = AsyncMock(side_effect=RuntimeError("invalid api key"))
+
+    def instantiate(names: list[str], **_: object) -> tuple[dict[str, ProviderAdapter], dict]:
+        return {name: hops[name] for name in names}, {}
+
+    with (
+        patch("asyncio.sleep", new_callable=AsyncMock),
+        patch.object(orchestrator, "_instantiate_providers", side_effect=instantiate),
+    ):
+        response = await orchestrator._call_provider(
+            "codex", dead, _synthesis_request(), phase="synthesis", remaining_providers=0
+        )
+
+    assert response.text == '{"verdict_field": "ok"}'
+    assert len(sent) == 1
+    assert "verdict_field" in json.loads(sent[0].content)["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_synthesis_prompt_without_structured_output_owes_json() -> None:
+    """The synthesis prompt always asks for JSON. A seat that cannot enforce a schema only
+    has that prompt, so the request says it owes JSON there."""
+    seat = Scripted(GenerateResponse(text='{"ok": true}'))
+    with patch("llm_council.engine.orchestrator.get_registry") as registry:
+        registry.return_value = MagicMock()
+        registry.return_value.get_provider.return_value = seat
+        orchestrator = Orchestrator(
+            providers=["openrouter"],
+            config=OrchestratorConfig(enable_artifacts=False, enable_health_check=False),
+        )
+    orchestrator._task = "Say ok."
+    orchestrator._subagent_name = "critic"
+    orchestrator._prepare_run("critic")
+    orchestrator._schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+    }
+
+    await orchestrator._run_synthesis({"openrouter": "draft text"}, "critique text")
+
+    assert seat.requests[0].structured_output is None
+    assert (seat.requests[0].metadata or {}).get("answer_format") == "json"
+
+
+@pytest.mark.asyncio
 async def test_a_refused_cut_answer_still_counts_its_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -131,11 +279,15 @@ async def test_a_refused_cut_answer_still_counts_its_tokens(
     assert attempts[0]["adapter_reported_model"] == SEAT
 
 
-def _prepared(mode: str) -> Orchestrator:
+def _prepared(
+    mode: str, providers: list[str] | None = None, models: list[str] | None = None
+) -> Orchestrator:
     with patch.object(Orchestrator, "_initialize_providers", lambda self: None):
         orchestrator = Orchestrator(
-            list(FIVE),
-            OrchestratorConfig(mode=mode, enable_artifacts=False, enable_health_check=False),
+            list(providers or FIVE),
+            OrchestratorConfig(
+                mode=mode, models=models, enable_artifacts=False, enable_health_check=False
+            ),
         )
         orchestrator._prepare_run("critic")
     return orchestrator
@@ -160,12 +312,28 @@ def test_review_mode_keeps_every_seat_without_a_warning() -> None:
     assert not (orchestrator._execution_plan or {}).get("warnings")
 
 
-@pytest.mark.asyncio
-async def test_a_structured_request_failing_over_to_a_plain_hop_carries_its_schema() -> None:
-    """A hop without structured output gets the schema in its prompt instead of a format
-    it cannot enforce, or its model would never see the schema."""
-    orchestrator = _orchestrator(["codex"], {"codex": "opencode-kimi"})
-    hop = Scripted(GenerateResponse(text='{"verdict_field": "ok"}'))
+def test_security_preferences_pair_each_model_with_its_own_seat() -> None:
+    """--models pair with --providers by name. The preference filter reorders the seats to
+    [claude, codex]; pairing with that order sent each model to the other vendor."""
+    orchestrator = _prepared("security", ["codex", "claude"], ["gpt-6-astra", "claude-fable-5-1"])
+
+    assert orchestrator._provider_names == ["claude", "codex"]
+    overrides = orchestrator._resolved_model_overrides
+    assert overrides.get("codex") == "gpt-6-astra"
+    assert overrides.get("claude") == "claude-fable-5-1"
+
+
+def test_models_survive_a_preference_filter_that_drops_seats() -> None:
+    """Three models for three seats still pair when the filter keeps two of the seats."""
+    orchestrator = _prepared("security", ["claude", "codex", SEAT], ["m-claude", "m-codex", SEAT])
+
+    assert orchestrator._provider_names == ["claude", "codex"]
+    overrides = orchestrator._resolved_model_overrides
+    assert overrides.get("claude") == "m-claude"
+    assert overrides.get("codex") == "m-codex"
+
+
+def _synthesis_request() -> GenerateRequest:
     schema = StructuredOutputConfig(
         json_schema={
             "type": "object",
@@ -174,7 +342,7 @@ async def test_a_structured_request_failing_over_to_a_plain_hop_carries_its_sche
         },
         name="test_schema",
     )
-    request = GenerateRequest(
+    return GenerateRequest(
         messages=[
             Message(role="system", content="You are the synthesizer."),
             Message(
@@ -184,6 +352,15 @@ async def test_a_structured_request_failing_over_to_a_plain_hop_carries_its_sche
         ],
         structured_output=schema,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_structured_request_failing_over_to_a_plain_hop_carries_its_schema() -> None:
+    """A hop without structured output gets the schema in its prompt instead of a format
+    it cannot enforce, or its model would never see the schema."""
+    orchestrator = _orchestrator(["codex"], {"codex": "opencode-kimi"})
+    hop = Scripted(GenerateResponse(text='{"verdict_field": "ok"}'))
+    request = _synthesis_request()
     dead = MagicMock()
     dead.generate = AsyncMock(side_effect=RuntimeError("invalid api key"))
 
@@ -201,6 +378,7 @@ async def test_a_structured_request_failing_over_to_a_plain_hop_carries_its_sche
     assert sent.structured_output is None
     assert sent.messages is not None
     assert "verdict_field" in str(sent.messages[-1].content)
+    assert (sent.metadata or {}).get("answer_format") == "json"
 
 
 def test_the_council_facade_rejects_models_it_cannot_pair() -> None:

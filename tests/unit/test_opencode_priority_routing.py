@@ -266,11 +266,13 @@ async def test_a_failing_middle_hop_hands_over_while_other_seats_remain(
     hop: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With other seats still drafting, an unclassified failure would drop the seat
-    before its last hop; Ollama's cut answer and missing key must hand over instead."""
+    before its last hop; Ollama's unusable cut answer (here nothing, all tokens spent)
+    and missing key must hand over instead. A cut free-text answer is kept and marks
+    the run degraded (owner, 2026-12-01)."""
     if hop == "truncated":
 
         async def cut(self: object, request: GenerateRequest) -> GenerateResponse:
-            return GenerateResponse(text="half an ans", finish_reason="length", model="kimi-k3")
+            return GenerateResponse(text="", finish_reason="length", model="kimi-k3")
 
         monkeypatch.setattr(OpenRouterProvider, "generate", cut)
         ollama = OllamaKimiProvider(api_key="offline-test")

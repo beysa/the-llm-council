@@ -26,6 +26,8 @@ from llm_council.providers.base import (
     ProviderCapabilities,
     ReasoningConfig,
     UnusableResponseError,
+    cut_answer_is_unusable,
+    stopped_at_token_ceiling,
 )
 
 # Default model, checked against OpenRouter's catalogue on 2026-09-21 (see DEFAULT_MODEL_PACKS
@@ -498,38 +500,12 @@ class OpenRouterProvider(ProviderAdapter):
             )
 
 
-def _is_one_complete_json_object(text: str | None) -> bool:
-    """True when ``text`` is one complete JSON object, alone or inside one code fence.
-
-    A cut-off answer can still contain a complete object, such as a JSON example early
-    in a Markdown draft, so only an answer that is nothing but the object passes.
-    """
-    cleaned = (text or "").strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.split("\n", 1)[1].strip() if "\n" in cleaned else ""
-        if cleaned.endswith("```"):
-            cleaned = cleaned[:-3].strip()
-    try:
-        return isinstance(json.loads(cleaned), dict)
-    except (ValueError, RecursionError):  # deep nesting raises RecursionError, not ValueError
-        return False
-
-
-def _cut_answer_is_unusable(request: GenerateRequest, response: GenerateResponse) -> bool:
-    """Is an answer that stopped at the token ceiling unusable?
-
-    It is when nothing was answered, or when the request asked for JSON and the object
-    never closed. A cut free-text answer is still the seat's answer: refusing it dropped
-    critique seats and failed whole runs (pre-push review, 2026-11-30).
-    """
-    if not (response.text or "").strip():
-        return True
-    expects_json = request.structured_output is not None or request.response_format is not None
-    return expects_json and not _is_one_complete_json_object(response.text)
-
-
 # Effort levels from shallow to deep, for lowering a seat's configured effort.
 _REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# The shallowest effort OpenRouter takes for every model. A run that asks for no
+# reasoning lowers a seat to it: dropping the seat's object instead let a reasoning model
+# think at its own default depth (the 2026-11-23 Carbon draft), deeper than ``light``.
+_SEAT_EFFORT_FLOOR = "low"
 
 
 def seat_reasoning_object(
@@ -537,16 +513,18 @@ def seat_reasoning_object(
 ) -> dict[str, Any] | None:
     """The reasoning object a seat sends: its configured one, within the run's profile.
 
-    ``--reasoning-profile off`` (``enabled=False``) or an effort of ``none`` sends no
-    reasoning control at all, and a requested effort below the configured one (``light``
-    asks for ``low``) lowers it. Otherwise the configured object goes out unchanged.
+    A requested effort below the configured one lowers it (``light`` asks for ``low``).
+    ``--reasoning-profile off`` (``enabled=False``) or an effort of ``none`` lowers it to
+    ``low``; it never removes the object, because a seat without one thinks at its
+    model's default depth. An object configured without an effort goes out unchanged.
     """
     if not configured:
         return None
-    if requested is not None and (not requested.enabled or requested.effort == "none"):
-        return None
     sent = dict(configured)
-    effort = requested.effort if requested is not None else None
+    if requested is None:
+        return sent
+    no_reasoning = not requested.enabled or requested.effort == "none"
+    effort = _SEAT_EFFORT_FLOOR if no_reasoning else requested.effort
     cap = sent.get("effort")
     if (
         effort in _REASONING_EFFORTS
@@ -572,11 +550,11 @@ class OpenRouterSeatProvider(OpenRouterProvider):
     nothing: ``{"max_tokens": 12000}`` still spent 21,569 tokens reasoning.
 
     An answer that stops at the token ceiling with nothing in it, or with a JSON object
-    the request asked for that never closed, is raised here as a non-retried
+    the request owed that never closed, is raised here as a non-retried
     ``empty_response`` failure that names the seat and its token split; the error keeps
     the response, so its tokens are still counted. A cut free-text answer is returned,
-    and the orchestrator warns that it was cut. A streaming response is an async
-    iterator whose finish reason is not known here, as in the Ollama adapter.
+    and the orchestrator names it and marks the run degraded. A streaming response is an
+    async iterator whose finish reason is not known here, as in the Ollama adapter.
     """
 
     def __init__(self, default_model: str, reasoning: Mapping[str, Any] | None = None) -> None:
@@ -603,8 +581,8 @@ class OpenRouterSeatProvider(OpenRouterProvider):
         response = await super().generate(request)
         if (
             isinstance(response, GenerateResponse)
-            and response.finish_reason == "length"
-            and _cut_answer_is_unusable(request, response)
+            and stopped_at_token_ceiling(response.finish_reason)
+            and cut_answer_is_unusable(request, response)
         ):
             raise UnusableResponseError(self._length_cut_message(response), response=response)
         return response

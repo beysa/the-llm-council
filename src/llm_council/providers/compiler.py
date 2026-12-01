@@ -367,21 +367,15 @@ def compile_request_for_provider(
     elif identity == "openrouter":
         if seat_reasoning:
             # The seat applies the run's profile to its own object, so it keeps the request's
-            # reasoning (light asks for low, off for none) instead of having it dropped.
+            # reasoning (light asks for low, and off lowers it to low rather than removing
+            # it) instead of having it dropped.
             sent = seat_reasoning_object(seat_reasoning, compiled.reasoning)
-            if sent:
-                decide(
-                    "reasoning",
-                    "transformed",
-                    f"seat sends its configured reasoning {json.dumps(sent, sort_keys=True)} "
-                    "in place of reasoning_effort",
-                )
-            else:
-                decide(
-                    "reasoning",
-                    "dropped",
-                    "the run's reasoning profile turned the seat's configured reasoning off",
-                )
+            decide(
+                "reasoning",
+                "transformed",
+                f"seat sends its configured reasoning {json.dumps(sent, sort_keys=True)} "
+                "in place of reasoning_effort",
+            )
         elif compiled.structured_output and compiled.reasoning and compiled.reasoning.enabled:
             update(reasoning=None)
             decide(

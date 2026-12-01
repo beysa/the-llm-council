@@ -71,6 +71,8 @@ from llm_council.providers.base import (
     UnusableResponseError,
     classify_error,
     ensure_text_response,
+    is_one_complete_json_object,
+    stopped_at_token_ceiling,
 )
 from llm_council.providers.compiler import compile_request_for_provider
 from llm_council.providers.concurrency import provider_call_slot
@@ -125,7 +127,8 @@ def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
     """Move a structured-output schema into the prompt, for an adapter that cannot enforce it.
 
     A seat that supports structured output gets a prompt without the schema; its
-    failover hop may not support it, and would otherwise never see the schema.
+    failover hop may not support it, and would otherwise never see the schema. The
+    request still owes the object, so a cut one fails over instead of being returned.
     """
     if request.structured_output is None:
         return request
@@ -133,6 +136,7 @@ def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
         "Structured output is not enforced for this provider. Return ONLY JSON that "
         "matches this schema:\n" + json.dumps(dict(request.structured_output.json_schema), indent=2)
     )
+    owed = {**(request.metadata or {}), "answer_format": "json"}
     messages = list(request.messages or [])
     if messages and messages[-1].role == "user" and isinstance(messages[-1].content, str):
         messages[-1] = messages[-1].model_copy(
@@ -142,8 +146,12 @@ def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
         messages.append(Message(role="user", content=note))
     else:
         prompt = f"{request.prompt or ''}\n\n{note}"
-        return request.model_copy(update={"structured_output": None, "prompt": prompt})
-    return request.model_copy(update={"structured_output": None, "messages": messages})
+        return request.model_copy(
+            update={"structured_output": None, "prompt": prompt, "metadata": owed}
+        )
+    return request.model_copy(
+        update={"structured_output": None, "messages": messages, "metadata": owed}
+    )
 
 
 _CHUNKING_CONTEXT_CHAR_THRESHOLD = 60_000
@@ -617,6 +625,13 @@ class CouncilResult(BaseModel):
                 **(self.degradation_report or {}),
                 "context_warnings": context_warnings,
             }
+        # Answers kept although the token ceiling cut them (owner, 2026-12-01).
+        cut_answers = plan.get("cut_answers") or []
+        if cut_answers:
+            self.degradation_report = {
+                **(self.degradation_report or {}),
+                "cut_answers": cut_answers,
+            }
         if self.execution_status == "cancelled":
             self.success = False
             return self
@@ -649,6 +664,7 @@ class CouncilResult(BaseModel):
             or pending_capabilities
             or plan.get("cleanup_incomplete")
             or context_warnings
+            or cut_answers
             or plan.get("persistence", {}).get("errors")
         )
         self.execution_status = "degraded" if degraded else "completed"
@@ -1485,6 +1501,10 @@ class Orchestrator:
                         name=self._subagent_name or "council_output",
                         strict=True,
                     )
+                else:
+                    # The prompt asks for JSON, so a cut object is refused as a structured
+                    # one would be, and the seat fails over instead of retrying in place.
+                    request.metadata = {**(request.metadata or {}), "answer_format": "json"}
                 total_attempts += 1
                 self._record_phase_prompt_metrics(
                     "synthesis",
@@ -1914,10 +1934,23 @@ class Orchestrator:
                     usage=response.usage,
                 )
                 ensure_text_response(response, provider=provider_name, phase=phase or "call")
-                if response.finish_reason == "length" and self._execution_plan is not None:
+                if (
+                    stopped_at_token_ceiling(response.finish_reason)
+                    and not is_one_complete_json_object(response.text)
+                    and self._execution_plan is not None
+                ):
+                    # A kept cut answer degrades the run (owner, 2026-12-01): see
+                    # CouncilResult.classify_execution.
                     self._execution_plan.setdefault("warnings", []).append(
                         f"{provider_name} {phase_label} answer stopped at the token ceiling "
-                        "(finish_reason=length) and is cut off"
+                        f"(finish_reason={response.finish_reason}) and is cut off"
+                    )
+                    self._execution_plan.setdefault("cut_answers", []).append(
+                        {
+                            "provider": provider_name,
+                            "phase": phase_label,
+                            "finish_reason": response.finish_reason,
+                        }
                     )
                 attempt_record["status"] = "completed"
                 # Every draft, critique and synthesis enters the run here, before it is
@@ -2572,15 +2605,19 @@ class Orchestrator:
 
         overrides = dict(self._config.model_overrides)
 
-        # A single --models entry applies to every active provider.
-        # When the caller provides one model per provider, preserve that pairing.
+        # A single --models entry applies to every active provider. One model per provider
+        # pairs with the configured providers by name, before provider preferences filter
+        # or reorder them: pairing with the filtered list sent each model to another
+        # vendor's seat, or dropped every model once the counts no longer matched.
         models = self._config.models
         if models and len(models) == 1:
             for provider_name in self._provider_names:
                 overrides[provider_name] = models[0]
-        elif models and len(models) == len(self._provider_names):
-            for provider_name, model in zip(self._provider_names, models, strict=False):
-                overrides[provider_name] = model
+        elif models:
+            configured = self._candidate_provider_names()
+            if len(models) == len(configured):
+                for provider_name, model in zip(configured, models, strict=True):
+                    overrides[provider_name] = model
 
         subagent_overrides = get_model_overrides(self._subagent_config or {}, self._resolved_mode)
         subagent_data = (

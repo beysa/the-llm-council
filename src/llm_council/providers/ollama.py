@@ -54,7 +54,7 @@ ceiling, and it treats a symptom. A follow-up council (claude-opus-5 +
 gpt-5.6-sol + deepseek-v4-pro, split 2-1 to keep False) converged on the sharper
 point: a docstring calling the guard temporary does not make it temporary. Half
 that gap is now closed in code -- see ``OllamaOutputTruncatedError``, which turns
-a truncated response into a visible seat failure. The remaining fix is upstream
+a truncated JSON answer into a visible seat failure. The remaining fix is upstream
 and outside this adapter's scope: derive the output budget from schema size.
 False remains the safer default here only until that lands, because
 True today would ship a seat that silently vanishes on exactly the heavy-schema
@@ -88,6 +88,8 @@ from llm_council.providers.base import (
     GenerateResponse,
     ProviderCapabilities,
     UnusableResponseError,
+    cut_answer_is_unusable,
+    stopped_at_token_ceiling,
 )
 from llm_council.providers.openrouter import OpenRouterProvider
 from llm_council.providers.quota_watch import spent_reason
@@ -109,12 +111,13 @@ _USAGE_LIMIT_PATTERN = re.compile(r"reached your [a-z -]*usage limit", re.IGNORE
 
 
 class OllamaOutputTruncatedError(UnusableResponseError):
-    """Raised when Ollama stops generating because the token budget ran out.
+    """Raised when Ollama stops at the token ceiling with an unusable answer.
 
-    Exists so a truncated answer becomes a VISIBLE seat failure rather than a
-    plausible-looking partial draft that gets critiqued and scored as if complete.
+    Unusable means nothing, or an owed JSON object that never closed. It becomes a
+    VISIBLE seat failure rather than a partial object that is scored as if complete.
     Its message is an ``empty_response`` so that, as the middle hop of a chain, the
-    seat hands over to its next hop at once instead of after a paid retry.
+    seat hands over to its next hop at once instead of after a paid retry. A cut
+    free-text answer is returned instead, and the run reports it as degraded.
     """
 
 
@@ -198,17 +201,24 @@ class OllamaProvider(OpenRouterProvider):
                 response=exc.response,
             ) from exc
 
-        # Turn truncation into an explicit failure. A response cut off at the token
-        # ceiling is still a well-formed HTTP 200 carrying a partial answer, so
-        # without this it flows onward and gets critiqued and scored as though the
-        # seat had finished -- the silent-degradation shape a 2026-08-28 council of
-        # claude + gpt-5.6-sol + deepseek-v4-pro unanimously flagged. Streaming
-        # responses are async iterators whose finish_reason is not knowable here.
-        if isinstance(response, GenerateResponse) and response.finish_reason == "length":
+        # Turn an unusable truncation into an explicit failure. A response cut off at the
+        # token ceiling is still a well-formed HTTP 200 carrying a partial answer, so
+        # without this an empty answer, or an owed JSON object that never closed, flows
+        # onward as though the seat had finished -- the silent-degradation shape a
+        # 2026-08-28 council of claude + gpt-5.6-sol + deepseek-v4-pro unanimously
+        # flagged. A cut free-text answer is returned, as by every adapter: the
+        # orchestrator names it and marks the run degraded (owner, 2026-12-01).
+        # Streaming responses are async iterators whose finish_reason is not knowable here.
+        if (
+            isinstance(response, GenerateResponse)
+            and stopped_at_token_ceiling(response.finish_reason)
+            and cut_answer_is_unusable(request, response)
+        ):
             raise OllamaOutputTruncatedError(
-                f"empty_response: Ollama stopped at the token ceiling (finish_reason='length') "
-                f"for model {response.model or request.model or self._default_model!r}; the "
-                f"draft is incomplete. Raise --max-tokens (24000 is the standing default for "
+                f"empty_response: Ollama stopped at the token ceiling "
+                f"(finish_reason={response.finish_reason!r}) for model "
+                f"{response.model or request.model or self._default_model!r}; the draft is "
+                f"incomplete. Raise --max-tokens (24000 is the standing default for "
                 f"structured subagents) or shorten the task.",
                 response=response,
             )
