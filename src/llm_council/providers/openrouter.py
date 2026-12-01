@@ -502,29 +502,28 @@ class OpenRouterProvider(ProviderAdapter):
 
 # Effort levels from shallow to deep, for lowering a seat's configured effort.
 _REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-# The shallowest effort OpenRouter takes for every model. A run that asks for no
-# reasoning lowers a seat to it: dropping the seat's object instead let a reasoning model
-# think at its own default depth (the 2026-11-23 Carbon draft), deeper than ``light``.
-_SEAT_EFFORT_FLOOR = "low"
 
 
 def seat_reasoning_object(
-    configured: Mapping[str, Any] | None, requested: ReasoningConfig | None
+    configured: Mapping[str, Any] | None,
+    requested: ReasoningConfig | None,
+    off: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The reasoning object a seat sends: its configured one, within the run's profile.
 
     A requested effort below the configured one lowers it (``light`` asks for ``low``).
-    ``--reasoning-profile off`` (``enabled=False``) or an effort of ``none`` lowers it to
-    ``low``; it never removes the object, because a seat without one thinks at its
-    model's default depth. An object configured without an effort goes out unchanged.
+    ``--reasoning-profile off`` (``enabled=False``) or an effort of ``none`` sends the
+    seat's ``reasoning_off`` object, or no object when it names none. Which is right
+    depends on the model: one that thinks only when asked (Claude over OpenRouter) is off
+    without an object, while one that thinks by default (Gemini 4 Carbon) then thinks at
+    its own depth, the 2026-11-23 empty draft, so its config entry names a shallow object.
     """
     if not configured:
         return None
+    if requested is not None and (not requested.enabled or requested.effort == "none"):
+        return dict(off) if off else None
     sent = dict(configured)
-    if requested is None:
-        return sent
-    no_reasoning = not requested.enabled or requested.effort == "none"
-    effort = _SEAT_EFFORT_FLOOR if no_reasoning else requested.effort
+    effort = requested.effort if requested is not None else None
     cap = sent.get("effort")
     if (
         effort in _REASONING_EFFORTS
@@ -542,35 +541,50 @@ class OpenRouterSeatProvider(OpenRouterProvider):
     entry in config.yaml, for example ``{"effort": "medium"}``. It is sent on every
     request of the seat, structured ones included, in place of the subagent's
     ``reasoning_effort``, within the run's reasoning profile (see
-    ``seat_reasoning_object``). Without it the base adapter sends no reasoning control
+    ``seat_reasoning_object``); ``reasoning_off`` is what the seat sends when the run
+    asks for no reasoning. Without them the base adapter sends no reasoning control
     on a structured request, so a reasoning model thinks at its own default depth inside
     the same ``max_tokens`` ceiling: on 2026-11-23 Gemini 4 Carbon spent 23,997 of
     24,000 tokens reasoning in a heavy-schema draft and answered nothing. For Gemini 3
     and later Google maps the object to a thinking level, so it steers depth but caps
     nothing: ``{"max_tokens": 12000}`` still spent 21,569 tokens reasoning.
 
-    An answer that stops at the token ceiling with nothing in it, or with a JSON object
-    the request owed that never closed, is raised here as a non-retried
-    ``empty_response`` failure that names the seat and its token split; the error keeps
-    the response, so its tokens are still counted. A cut free-text answer is returned,
-    and the orchestrator names it and marks the run degraded. A streaming response is an
-    async iterator whose finish reason is not known here, as in the Ollama adapter.
+    An answer that stops at the token ceiling with nothing in it is raised here as a
+    non-retried ``empty_response`` failure that names the seat and its token split; the
+    error keeps the response, so its tokens are still counted. Any other cut answer, a
+    JSON object the API enforced included, is returned, and the orchestrator decides what
+    it is worth: it reads a synthesis answer the way its validator does. A streaming
+    response is an async iterator whose finish reason is not known here, as in the
+    Ollama adapter.
     """
 
-    def __init__(self, default_model: str, reasoning: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        default_model: str,
+        reasoning: Mapping[str, Any] | None = None,
+        reasoning_off: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(default_model=default_model)
         self._seat_reasoning = dict(reasoning) if reasoning else None
+        self._seat_reasoning_off = dict(reasoning_off) if reasoning_off else None
 
     @property
     def seat_reasoning(self) -> dict[str, Any] | None:
         """The reasoning object configured for this seat, if any."""
         return dict(self._seat_reasoning) if self._seat_reasoning else None
 
+    @property
+    def seat_reasoning_off(self) -> dict[str, Any] | None:
+        """The object this seat sends when the run asks for no reasoning, if any."""
+        return dict(self._seat_reasoning_off) if self._seat_reasoning_off else None
+
     def _build_request_body(self, request: GenerateRequest) -> dict[str, Any]:
         body = super()._build_request_body(request)
         if self._seat_reasoning:
             body.pop("reasoning_effort", None)
-            sent = seat_reasoning_object(self._seat_reasoning, request.reasoning)
+            sent = seat_reasoning_object(
+                self._seat_reasoning, request.reasoning, self._seat_reasoning_off
+            )
             if sent:
                 body["reasoning"] = sent
         return body
@@ -582,7 +596,7 @@ class OpenRouterSeatProvider(OpenRouterProvider):
         if (
             isinstance(response, GenerateResponse)
             and stopped_at_token_ceiling(response.finish_reason)
-            and cut_answer_is_unusable(request, response)
+            and cut_answer_is_unusable(response)
         ):
             raise UnusableResponseError(self._length_cut_message(response), response=response)
         return response
@@ -599,14 +613,18 @@ class OpenRouterSeatProvider(OpenRouterProvider):
             split = "the provider reported no reasoning-token split"
         return (
             f"empty_response: {self._default_model} returned no usable answer: it stopped "
-            f"at the token ceiling (finish_reason=length) before the answer was complete; "
+            f"at the token ceiling (finish_reason={response.finish_reason}) before the answer "
+            f"was complete; "
             f"{split}. Give this seat a lower reasoning level in config.yaml (a providers: "
             f"entry named {self._default_model} with reasoning: effort) or raise --max-tokens."
         )
 
 
 def create_openrouter_for_model(
-    model: str, *, reasoning: Mapping[str, Any] | None = None
+    model: str,
+    *,
+    reasoning: Mapping[str, Any] | None = None,
+    reasoning_off: Mapping[str, Any] | None = None,
 ) -> OpenRouterProvider:
     """Create an OpenRouter provider instance configured for a specific model.
 
@@ -617,6 +635,8 @@ def create_openrouter_for_model(
         model: OpenRouter model ID (e.g., "anthropic/claude-3.5-sonnet").
         reasoning: Optional OpenRouter reasoning object for this seat, from its
             ``providers:`` entry in config.yaml (see OpenRouterSeatProvider).
+        reasoning_off: Optional object the seat sends when the run asks for no
+            reasoning, from the same entry.
 
     Returns:
         Configured OpenRouterSeatProvider instance.
@@ -625,7 +645,9 @@ def create_openrouter_for_model(
         >>> provider = create_openrouter_for_model("openai/gpt-4o")
         >>> # This provider will always use gpt-4o for requests
     """
-    return OpenRouterSeatProvider(default_model=model, reasoning=reasoning)
+    return OpenRouterSeatProvider(
+        default_model=model, reasoning=reasoning, reasoning_off=reasoning_off
+    )
 
 
 # Register the provider

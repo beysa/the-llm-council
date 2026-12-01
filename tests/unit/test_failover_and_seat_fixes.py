@@ -1,9 +1,10 @@
 """Fixes from the pre-push reviews of 2026-11-30.
 
 Cut answers, the accounting of refused answers, security-mode seat preferences,
-structured failovers and model-count checks. The second review and the owner's
-cut-answer rule (2026-12-01) add: a JSON answer the prompt asked for fails over when
-cut, a kept cut answer marks the run degraded, and --models pair with seats by name.
+structured failovers and model-count checks. The later reviews and the owner's
+cut-answer rule (2026-12-01) add: a synthesis answer the ceiling cut before any JSON
+object closed fails over from every adapter, one whose object closed is used, a kept
+cut answer marks the run degraded under its seat, and --models pair with seats by name.
 """
 
 from __future__ import annotations
@@ -65,6 +66,18 @@ class Scripted(ProviderAdapter):
 
     async def doctor(self) -> DoctorResult:
         return DoctorResult(ok=True, message="ok")
+
+
+class Sequenced(Scripted):
+    """Answers with each response in turn, then keeps answering with the last one."""
+
+    def __init__(self, *responses: GenerateResponse) -> None:
+        super().__init__(responses[-1])
+        self.responses = list(responses)
+
+    async def generate(self, request: GenerateRequest) -> GenerateResponse:
+        self.requests.append(request)
+        return self.responses[min(len(self.requests), len(self.responses)) - 1]
 
 
 def _orchestrator(providers: list[str], fallbacks: dict[str, str] | None = None) -> Orchestrator:
@@ -215,16 +228,14 @@ async def test_a_prompt_json_answer_cut_at_the_ceiling_fails_over_at_once() -> N
     assert "verdict_field" in json.loads(sent[0].content)["messages"][-1]["content"]
 
 
-@pytest.mark.asyncio
-async def test_a_synthesis_prompt_without_structured_output_owes_json() -> None:
-    """The synthesis prompt always asks for JSON. A seat that cannot enforce a schema only
-    has that prompt, so the request says it owes JSON there."""
-    seat = Scripted(GenerateResponse(text='{"ok": true}'))
+def _synthesizer(seat_name: str, seat: ProviderAdapter) -> Orchestrator:
+    """A critic run whose only synthesis seat is ``seat`` (a name without a slash, so a
+    COUNCIL_MODELS set in the shell cannot swap real OpenRouter seats in)."""
     with patch("llm_council.engine.orchestrator.get_registry") as registry:
         registry.return_value = MagicMock()
         registry.return_value.get_provider.return_value = seat
         orchestrator = Orchestrator(
-            providers=["openrouter"],
+            providers=[seat_name],
             config=OrchestratorConfig(enable_artifacts=False, enable_health_check=False),
         )
     orchestrator._task = "Say ok."
@@ -235,11 +246,122 @@ async def test_a_synthesis_prompt_without_structured_output_owes_json() -> None:
         "properties": {"ok": {"type": "boolean"}},
         "required": ["ok"],
     }
+    return orchestrator
 
-    await orchestrator._run_synthesis({"openrouter": "draft text"}, "critique text")
 
-    assert seat.requests[0].structured_output is None
-    assert (seat.requests[0].metadata or {}).get("answer_format") == "json"
+@pytest.mark.asyncio
+async def test_a_synthesis_answer_cut_after_a_whole_object_is_used() -> None:
+    """The synthesis validator reads the first whole object out of surrounding text, so an
+    answer the ceiling cut after its object closed is usable. Refusing it aborted an
+    OpenCode-only synthesis (third pre-push review, 2026-12-01)."""
+
+    def go(request: httpx.Request) -> httpx.Response:
+        return _go_answer('{"ok": true}\n\nNotes: the drafts disagreed on the cache lay', "length")
+
+    seat = OpenCodeKimiProvider(
+        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(go))
+    )
+    orchestrator = _synthesizer("opencode-kimi", seat)
+
+    result, _attempts = await orchestrator._run_synthesis(
+        {"opencode-kimi": "draft text"}, "critique text"
+    )
+
+    assert result.ok is True
+    assert "cut_answers" not in (orchestrator._execution_plan or {})
+
+
+@pytest.mark.asyncio
+async def test_a_retried_synthesis_attempt_leaves_no_cut_record() -> None:
+    """Only a kept answer degrades the run. A cut attempt whose object closed but failed
+    the schema is retried; it must not stay in cut_answers once the retry is whole."""
+    seat = Sequenced(
+        GenerateResponse(text='{"wrong": 1}\n\nNotes: the drafts disag', finish_reason="length"),
+        GenerateResponse(text='{"ok": true}', finish_reason="stop"),
+    )
+    orchestrator = _synthesizer("plain", seat)
+
+    result, attempts = await orchestrator._run_synthesis({"plain": "draft text"}, "critique text")
+
+    assert result.ok is True
+    assert attempts == 2
+    assert "cut_answers" not in (orchestrator._execution_plan or {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"ok": tr',
+        # Deep nesting makes json.loads raise RecursionError instead of ValueError.
+        pytest.param('{"ok": ' + "[" * 5000, id="deep-nesting"),
+        # An integer past Python's conversion limit makes it raise a plain ValueError.
+        pytest.param('{"n": ' + "1" * 5000, id="oversized-integer"),
+    ],
+)
+async def test_an_unusable_synthesis_cut_fails_over_from_a_plain_adapter(text: str) -> None:
+    """A synthesis answer cut before any object closed is refused by the run itself, so it
+    fails over from every adapter: plain openrouter, Sakana and the native adapters do not
+    refuse it on their own, and synthesis used to retry the same seat for it."""
+    orchestrator = _orchestrator(["plain"], {"plain": "hop"})
+    plain = Scripted(GenerateResponse(text=text, finish_reason="length"))
+    hop = Scripted(GenerateResponse(text='{"ok": true}'))
+
+    with (
+        patch("asyncio.sleep", new_callable=AsyncMock),
+        patch.object(orchestrator, "_instantiate_providers", return_value=({"hop": hop}, {})),
+    ):
+        response = await orchestrator._call_provider(
+            "plain",
+            plain,
+            GenerateRequest(prompt="Return the JSON."),
+            phase="synthesis",
+            remaining_providers=0,
+        )
+
+    assert response.text == '{"ok": true}'
+    assert len(plain.requests) == 1
+    assert "cut_answers" not in orchestrator._execution_plan
+
+
+@pytest.mark.asyncio
+async def test_a_cut_answer_from_a_failover_hop_is_recorded_under_its_seat() -> None:
+    """The draft belongs to the seat. The hop that wrote it may be a seat of the run too,
+    and that seat's own draft is whole (third pre-push review, 2026-12-01)."""
+    orchestrator = _orchestrator(["opencode-kimi"], {"opencode-kimi": "moonshotai/kimi-k3.1-pro"})
+    hop = Scripted(GenerateResponse(text="half a draft", finish_reason="length"))
+    dead = MagicMock()
+    dead.generate = AsyncMock(side_effect=RuntimeError("invalid api key"))
+
+    with (
+        patch("asyncio.sleep", new_callable=AsyncMock),
+        patch.object(
+            orchestrator,
+            "_instantiate_providers",
+            return_value=({"moonshotai/kimi-k3.1-pro": hop}, {}),
+        ),
+    ):
+        await orchestrator._call_provider(
+            "opencode-kimi",
+            dead,
+            GenerateRequest(prompt="hi"),
+            phase="draft",
+            remaining_providers=0,
+        )
+
+    warnings = orchestrator._execution_plan.get("warnings", [])
+    assert any(
+        w.startswith("opencode-kimi draft answer") and "served by moonshotai/kimi-k3.1-pro" in w
+        for w in warnings
+    ), warnings
+    assert orchestrator._execution_plan["cut_answers"] == [
+        {
+            "provider": "opencode-kimi",
+            "served_by": "moonshotai/kimi-k3.1-pro",
+            "phase": "draft",
+            "finish_reason": "length",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -378,7 +500,6 @@ async def test_a_structured_request_failing_over_to_a_plain_hop_carries_its_sche
     assert sent.structured_output is None
     assert sent.messages is not None
     assert "verdict_field" in str(sent.messages[-1].content)
-    assert (sent.metadata or {}).get("answer_format") == "json"
 
 
 def test_the_council_facade_rejects_models_it_cannot_pair() -> None:

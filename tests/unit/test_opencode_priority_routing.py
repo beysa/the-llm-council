@@ -108,6 +108,7 @@ async def _call_seat(
     *,
     remaining_providers: int = 0,
     seat_error: str = SPENT,
+    phase: str = "draft",
 ) -> GenerateResponse:
     def build(names: list[str]) -> tuple[dict[str, object], dict[str, str]]:
         # A failover loop would spin forever with asyncio.sleep patched out; stop it here.
@@ -124,7 +125,7 @@ async def _call_seat(
                 "opencode-kimi",
                 _dead(seat_error),
                 GenerateRequest(prompt="hi", model="kimi-k3.1-pro"),
-                phase="draft",
+                phase=phase,
                 remaining_providers=remaining_providers,
             )
         finally:
@@ -266,13 +267,18 @@ async def test_a_failing_middle_hop_hands_over_while_other_seats_remain(
     hop: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With other seats still drafting, an unclassified failure would drop the seat
-    before its last hop; Ollama's unusable cut answer (here nothing, all tokens spent)
-    and missing key must hand over instead. A cut free-text answer is kept and marks
-    the run degraded (owner, 2026-12-01)."""
+    before its last hop. A synthesis answer the ceiling cut before its JSON object
+    closed, and Ollama's missing key, must hand over at once instead, without a retry
+    on the hop. A cut free-text answer is kept and marks the run degraded (owner,
+    2026-12-01)."""
+    calls: list[GenerateRequest] = []
     if hop == "truncated":
 
         async def cut(self: object, request: GenerateRequest) -> GenerateResponse:
-            return GenerateResponse(text="", finish_reason="length", model="kimi-k3")
+            calls.append(request)
+            return GenerateResponse(
+                text='{"half": "an ans', finish_reason="length", model="kimi-k3"
+            )
 
         monkeypatch.setattr(OpenRouterProvider, "generate", cut)
         ollama = OllamaKimiProvider(api_key="offline-test")
@@ -284,10 +290,17 @@ async def test_a_failing_middle_hop_hands_over_while_other_seats_remain(
     openrouter = Answering()
     adapters: dict[str, object] = {"ollama-kimi": ollama, "moonshotai/kimi-k3.1-pro": openrouter}
 
-    response = await _call_seat(orchestrator, adapters, remaining_providers=4)
+    response = await _call_seat(
+        orchestrator,
+        adapters,
+        remaining_providers=4,
+        phase="synthesis" if hop == "truncated" else "draft",
+    )
 
     assert response.text == "answered"
     assert adapters["built"] == ["ollama-kimi", "moonshotai/kimi-k3.1-pro"]
+    if hop == "truncated":
+        assert len(calls) == 1
 
 
 @pytest.mark.asyncio

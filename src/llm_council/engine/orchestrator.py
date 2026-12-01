@@ -123,12 +123,17 @@ def _seat_reasoning_of(adapter: object) -> Mapping[str, Any] | None:
     return value if isinstance(value, Mapping) else None
 
 
+def _seat_reasoning_off_of(adapter: object) -> Mapping[str, Any] | None:
+    """What an OpenRouter seat adapter sends when the run asks for no reasoning, if any."""
+    value = getattr(adapter, "seat_reasoning_off", None)
+    return value if isinstance(value, Mapping) else None
+
+
 def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
     """Move a structured-output schema into the prompt, for an adapter that cannot enforce it.
 
     A seat that supports structured output gets a prompt without the schema; its
-    failover hop may not support it, and would otherwise never see the schema. The
-    request still owes the object, so a cut one fails over instead of being returned.
+    failover hop may not support it, and would otherwise never see the schema.
     """
     if request.structured_output is None:
         return request
@@ -136,7 +141,6 @@ def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
         "Structured output is not enforced for this provider. Return ONLY JSON that "
         "matches this schema:\n" + json.dumps(dict(request.structured_output.json_schema), indent=2)
     )
-    owed = {**(request.metadata or {}), "answer_format": "json"}
     messages = list(request.messages or [])
     if messages and messages[-1].role == "user" and isinstance(messages[-1].content, str):
         messages[-1] = messages[-1].model_copy(
@@ -146,12 +150,8 @@ def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
         messages.append(Message(role="user", content=note))
     else:
         prompt = f"{request.prompt or ''}\n\n{note}"
-        return request.model_copy(
-            update={"structured_output": None, "prompt": prompt, "metadata": owed}
-        )
-    return request.model_copy(
-        update={"structured_output": None, "messages": messages, "metadata": owed}
-    )
+        return request.model_copy(update={"structured_output": None, "prompt": prompt})
+    return request.model_copy(update={"structured_output": None, "messages": messages})
 
 
 _CHUNKING_CONTEXT_CHAR_THRESHOLD = 60_000
@@ -1501,10 +1501,6 @@ class Orchestrator:
                         name=self._subagent_name or "council_output",
                         strict=True,
                     )
-                else:
-                    # The prompt asks for JSON, so a cut object is refused as a structured
-                    # one would be, and the seat fails over instead of retrying in place.
-                    request.metadata = {**(request.metadata or {}), "answer_format": "json"}
                 total_attempts += 1
                 self._record_phase_prompt_metrics(
                     "synthesis",
@@ -1759,7 +1755,10 @@ class Orchestrator:
         # already-compiled copy.
         base_request = request
         compiled = compile_request_for_provider(
-            provider_name, request, seat_reasoning=_seat_reasoning_of(adapter)
+            provider_name,
+            request,
+            seat_reasoning=_seat_reasoning_of(adapter),
+            seat_reasoning_off=_seat_reasoning_off_of(adapter),
         )
         self._record_request_compilation(
             phase=phase,
@@ -1934,24 +1933,38 @@ class Orchestrator:
                     usage=response.usage,
                 )
                 ensure_text_response(response, provider=provider_name, phase=phase or "call")
-                if (
-                    stopped_at_token_ceiling(response.finish_reason)
-                    and not is_one_complete_json_object(response.text)
-                    and self._execution_plan is not None
-                ):
-                    # A kept cut answer degrades the run (owner, 2026-12-01): see
-                    # CouncilResult.classify_execution.
-                    self._execution_plan.setdefault("warnings", []).append(
-                        f"{provider_name} {phase_label} answer stopped at the token ceiling "
-                        f"(finish_reason={response.finish_reason}) and is cut off"
-                    )
-                    self._execution_plan.setdefault("cut_answers", []).append(
-                        {
-                            "provider": provider_name,
+                if stopped_at_token_ceiling(response.finish_reason):
+                    if phase == "synthesis":
+                        # Synthesis owes one JSON object, enforced or asked for in the prompt.
+                        # A cut answer the validator can still read holds a whole object and
+                        # is used; one it cannot read fails over at once, from any adapter
+                        # (owner, 2026-12-01). Its usage is already counted above.
+                        if not self._holds_json_object(response.text or ""):
+                            raise UnusableResponseError(
+                                f"empty_response: {provider_name} synthesis answer stopped at "
+                                f"the token ceiling (finish_reason={response.finish_reason}) "
+                                "before its JSON object closed"
+                            )
+                    elif (
+                        not is_one_complete_json_object(response.text)
+                        and self._execution_plan is not None
+                    ):
+                        # A kept cut answer degrades the run (owner, 2026-12-01): see
+                        # CouncilResult.classify_execution. It is the seat's answer, whichever
+                        # hop wrote it: a hop may be a seat of this run too.
+                        served = "" if provider_name == seat else f" (served by {provider_name})"
+                        self._execution_plan.setdefault("warnings", []).append(
+                            f"{seat} {phase_label} answer stopped at the token ceiling "
+                            f"(finish_reason={response.finish_reason}) and is cut off{served}"
+                        )
+                        cut: dict[str, Any] = {
+                            "provider": seat,
                             "phase": phase_label,
                             "finish_reason": response.finish_reason,
                         }
-                    )
+                        if provider_name != seat:
+                            cut["served_by"] = provider_name
+                        self._execution_plan.setdefault("cut_answers", []).append(cut)
                 attempt_record["status"] = "completed"
                 # Every draft, critique and synthesis enters the run here, before it is
                 # stored or handed to the next stage: the claude seat knows the account's
@@ -2080,6 +2093,7 @@ class Orchestrator:
                                 provider_name,
                                 failover_request,
                                 seat_reasoning=_seat_reasoning_of(adapter),
+                                seat_reasoning_off=_seat_reasoning_off_of(adapter),
                             )
                             self._record_request_compilation(
                                 phase=phase,
@@ -2410,8 +2424,12 @@ class Orchestrator:
             try:
                 if treat_as_models or ("/" in name and name != "openrouter"):
                     # The seat's own reasoning budget, from its providers: entry in config.yaml.
-                    seat_reasoning = self._config.provider_configs.get(name, {}).get("reasoning")
-                    providers[name] = create_openrouter_for_model(name, reasoning=seat_reasoning)
+                    entry = self._config.provider_configs.get(name, {})
+                    providers[name] = create_openrouter_for_model(
+                        name,
+                        reasoning=entry.get("reasoning"),
+                        reasoning_off=entry.get("reasoning_off"),
+                    )
                     continue
                 kwargs = self._config.provider_configs.get(name, {})
                 providers[name] = self._registry.get_provider(name, **kwargs)
@@ -3913,6 +3931,15 @@ class Orchestrator:
             if best is None or len(draft_text) > len(best[1]):
                 best = (provider_name, draft_text)
         return best
+
+    def _holds_json_object(self, text: str) -> bool:
+        """Can the synthesis validator read one JSON object out of ``text``?"""
+        try:
+            return self._extract_json(text) is not None
+        # json.loads gives up on very deep nesting (RecursionError) and on an integer
+        # past Python's conversion limit (a plain ValueError, not a JSONDecodeError).
+        except (RecursionError, ValueError):
+            return False
 
     def _extract_json(self, text: str) -> dict[str, Any] | None:
         """Extract the first JSON object from a response string.

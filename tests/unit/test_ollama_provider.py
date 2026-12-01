@@ -14,6 +14,7 @@ from llm_council.providers.base import (
     ReasoningConfig,
     classify_error,
 )
+from llm_council.providers.compiler import compile_request_for_provider
 from llm_council.providers.ollama import (
     OllamaDeepSeekProvider,
     OllamaKimiProvider,
@@ -123,6 +124,32 @@ def test_reasoning_effort_passes_through_unmodified(effort: str) -> None:
     assert body["reasoning_effort"] == effort
 
 
+def test_off_turns_ollama_thinking_off() -> None:
+    """Without an effort the model thinks at its own default depth, which made off the
+    deepest profile on this seat; Ollama takes none."""
+    request = GenerateRequest(
+        messages=[Message(role="user", content="hi")], reasoning=ReasoningConfig(enabled=False)
+    )
+
+    body = OllamaProvider(api_key="sk-test")._build_request_body(request)
+
+    assert body.get("reasoning_effort") == "none"
+
+
+def test_the_compile_record_says_what_off_sends_to_ollama() -> None:
+    compiled = compile_request_for_provider(
+        "ollama-kimi",
+        GenerateRequest(
+            messages=[Message(role="user", content="hi")],
+            reasoning=ReasoningConfig(enabled=False),
+        ),
+    )
+
+    reasoning = [d for d in compiled.decisions if d.option == "reasoning"]
+    assert [d.action for d in reasoning] == ["transformed"], reasoning
+    assert "none" in reasoning[0].detail
+
+
 def test_request_body_omits_openrouter_only_fields() -> None:
     """cache_control is model-prefix gated upstream and must never reach Ollama."""
     request = GenerateRequest(
@@ -222,36 +249,27 @@ def test_duplicate_provider_names_collapse_but_distinct_names_do_not() -> None:
     }
 
 
-# Ollama has no structured output, so a request that owes JSON carries it in the prompt.
-OWES_JSON = {"answer_format": "json"}
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("text", "metadata"),
-    [('{"half": "an ans', OWES_JSON), ("", None)],
-    ids=["owed-json", "empty"],
-)
 async def test_truncated_response_raises_instead_of_being_scored(
-    text: str, metadata: dict[str, str] | None, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unusable response cut off at the token ceiling must fail loudly, not flow onward.
+    """An empty response cut off at the token ceiling must fail loudly, not flow onward.
 
-    Truncation arrives as a well-formed HTTP 200 carrying a partial answer, so
-    without this guard the fragment is critiqued and scored as if the seat had
-    finished. Flagged unanimously by a 2026-08-28 council of claude + gpt-5.6-sol
-    + deepseek-v4-pro reviewing this adapter. Since 2026-12-01 (owner) a cut
-    free-text answer is kept instead, and the run reports it as degraded.
+    Truncation arrives as a well-formed HTTP 200, so without this guard nothing would
+    say the seat answered nothing. Flagged unanimously by a 2026-08-28 council of claude
+    + gpt-5.6-sol + deepseek-v4-pro reviewing this adapter. A cut synthesis answer that
+    holds no JSON object is refused by the orchestrator, for every adapter; a cut
+    free-text answer is kept, and the run reports it as degraded (owner, 2026-12-01).
     """
 
     async def fake_generate(self: object, request: GenerateRequest) -> GenerateResponse:
-        return GenerateResponse(text=text, finish_reason="length", model="kimi-k3")
+        return GenerateResponse(text="", finish_reason="length", model="kimi-k3")
 
     monkeypatch.setattr(OpenRouterProvider, "generate", fake_generate)
 
     with pytest.raises(OllamaOutputTruncatedError) as excinfo:
         await OllamaProvider(api_key="sk-test").generate(
-            GenerateRequest(messages=[Message(role="user", content="hi")], metadata=metadata)
+            GenerateRequest(messages=[Message(role="user", content="hi")])
         )
 
     assert "finish_reason='length'" in str(excinfo.value)
@@ -263,13 +281,13 @@ async def test_a_truncated_answer_fails_over_at_once(monkeypatch: pytest.MonkeyP
     """As the middle hop of a chain, a cut answer must hand over now, not after a paid retry."""
 
     async def fake_generate(self: object, request: GenerateRequest) -> GenerateResponse:
-        return GenerateResponse(text='{"half": "an ans', finish_reason="length", model="kimi-k3")
+        return GenerateResponse(text="", finish_reason="length", model="kimi-k3")
 
     monkeypatch.setattr(OpenRouterProvider, "generate", fake_generate)
 
     with pytest.raises(OllamaOutputTruncatedError) as excinfo:
         await OllamaProvider(api_key="sk-test").generate(
-            GenerateRequest(messages=[Message(role="user", content="hi")], metadata=OWES_JSON)
+            GenerateRequest(messages=[Message(role="user", content="hi")])
         )
 
     assert classify_error(str(excinfo.value)) is ErrorType.EMPTY_RESPONSE

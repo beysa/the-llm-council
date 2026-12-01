@@ -92,11 +92,13 @@ def compile_request_for_provider(
     request: GenerateRequest,
     *,
     seat_reasoning: Mapping[str, Any] | None = None,
+    seat_reasoning_off: Mapping[str, Any] | None = None,
 ) -> CompiledProviderRequest:
     """Compile a generic request to the effective request for one provider.
 
     ``seat_reasoning`` is the reasoning object configured for an OpenRouter seat (see
-    ``OpenRouterSeatProvider``). The seat sends it in place of the subagent's effort,
+    ``OpenRouterSeatProvider``), and ``seat_reasoning_off`` what the seat sends when the
+    run asks for no reasoning. The seat sends them in place of the subagent's effort,
     structured requests included, so the decision log records what the seat sends.
     """
 
@@ -366,16 +368,23 @@ def compile_request_for_provider(
 
     elif identity == "openrouter":
         if seat_reasoning:
-            # The seat applies the run's profile to its own object, so it keeps the request's
-            # reasoning (light asks for low, and off lowers it to low rather than removing
-            # it) instead of having it dropped.
-            sent = seat_reasoning_object(seat_reasoning, compiled.reasoning)
-            decide(
-                "reasoning",
-                "transformed",
-                f"seat sends its configured reasoning {json.dumps(sent, sort_keys=True)} "
-                "in place of reasoning_effort",
-            )
+            # The seat applies the run's profile to its own object (light asks for low, off
+            # sends the seat's reasoning_off object), so it keeps the request's reasoning.
+            sent = seat_reasoning_object(seat_reasoning, compiled.reasoning, seat_reasoning_off)
+            if sent:
+                decide(
+                    "reasoning",
+                    "transformed",
+                    f"seat sends its configured reasoning {json.dumps(sent, sort_keys=True)} "
+                    "in place of reasoning_effort",
+                )
+            else:
+                decide(
+                    "reasoning",
+                    "dropped",
+                    "the run asked for no reasoning and the seat names no reasoning_off "
+                    "object, so it sends none",
+                )
         elif compiled.structured_output and compiled.reasoning and compiled.reasoning.enabled:
             update(reasoning=None)
             decide(
@@ -436,6 +445,25 @@ def compile_request_for_provider(
             allow_structured_output=False,
             provider_label="Gemini CLI",
         )
+
+    # Without an effort a Go or Ollama model thinks at its own default depth, which made
+    # --reasoning-profile off the deepest profile on these seats; their adapters send the
+    # shallowest effort instead (owner, 2026-12-01).
+    if compiled.reasoning is not None and not compiled.reasoning.enabled:
+        if identity.startswith("opencode"):
+            decide(
+                "reasoning",
+                "transformed",
+                "reasoning off is sent as the shallowest effort Go lists for the model "
+                "(low for kimi-k3.1-pro and qwen4-max), not left to its default depth",
+            )
+        elif identity.startswith("ollama"):
+            decide(
+                "reasoning",
+                "transformed",
+                "reasoning off is sent as reasoning_effort none, not left to the model's "
+                "default depth",
+            )
 
     if identity in {"claude", "codex"} and compiled.max_tokens is not None:
         update(max_tokens=None)

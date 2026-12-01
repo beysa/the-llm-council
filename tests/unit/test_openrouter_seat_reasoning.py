@@ -47,12 +47,17 @@ def _structured(**kwargs: Any) -> GenerateRequest:
     )
 
 
-def _seat_from_config(reasoning: dict[str, Any]) -> OpenRouterProvider:
+def _seat_from_config(
+    reasoning: dict[str, Any], reasoning_off: dict[str, Any] | None = None
+) -> OpenRouterProvider:
     """Build the seat the way a council run does: config entry -> orchestrator -> adapter."""
+    entry: dict[str, Any] = {"reasoning": reasoning}
+    if reasoning_off is not None:
+        entry["reasoning_off"] = reasoning_off
     runner = Orchestrator(
         [SEAT],
         OrchestratorConfig(
-            provider_configs={SEAT: {"reasoning": reasoning}},
+            provider_configs={SEAT: entry},
             enable_artifacts=False,
             enable_health_check=False,
         ),
@@ -69,16 +74,25 @@ def test_config_loader_forwards_reasoning_only_for_slash_seats() -> None:
 
     config = {
         "providers": [
-            {"name": SEAT, "reasoning": {"max_tokens": 8000}},
+            {
+                "name": SEAT,
+                "reasoning": {"max_tokens": 8000},
+                "reasoning_off": {"effort": "low"},
+            },
             # A native adapter takes no reasoning kwarg; forwarding one would take it down.
-            {"name": "claude", "default_model": "claude-fable-5-1", "reasoning": {"effort": "low"}},
+            {
+                "name": "claude",
+                "default_model": "claude-fable-5-1",
+                "reasoning": {"effort": "low"},
+                "reasoning_off": {"effort": "low"},
+            },
             # Not a mapping: ignored, like other malformed entries.
-            {"name": "perplexity/sonar-pro", "reasoning": "high"},
+            {"name": "perplexity/sonar-pro", "reasoning": "high", "reasoning_off": "low"},
         ]
     }
     with patch("llm_council.cli.main._load_config", return_value=config):
         assert _load_provider_configs() == {
-            SEAT: {"reasoning": {"max_tokens": 8000}},
+            SEAT: {"reasoning": {"max_tokens": 8000}, "reasoning_off": {"effort": "low"}},
             "claude": {"default_model": "claude-fable-5-1"},
         }
 
@@ -127,13 +141,6 @@ def _plain() -> GenerateRequest:
     return GenerateRequest(prompt="Synthetic test", max_tokens=24000)
 
 
-def _prompt_json() -> GenerateRequest:
-    """The schema rides in the prompt, as in an inline-schema synthesis retry."""
-    return GenerateRequest(
-        prompt="Synthetic test", max_tokens=24000, metadata={"answer_format": "json"}
-    )
-
-
 def _finished(content: str | None, finish_reason: str = "length") -> dict[str, Any]:
     return {
         "id": "gen-synthetic",
@@ -164,7 +171,7 @@ async def _generate(provider: OpenRouterProvider, request: GenerateRequest, raw:
 
 
 REQUESTS = pytest.mark.parametrize(
-    "make_request", [_structured, _plain, _prompt_json], ids=["structured", "plain", "prompt-json"]
+    "make_request", [_structured, _plain], ids=["structured", "plain"]
 )
 
 
@@ -195,28 +202,72 @@ def _assert_refused(caught: pytest.ExceptionInfo[RuntimeError]) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content", CUT_OFF)
-async def test_seat_rejects_a_structured_answer_cut_at_the_ceiling(monkeypatch, content) -> None:
-    """An answer owed as one JSON object is unusable once the ceiling cut it."""
+async def test_seat_leaves_a_cut_structured_answer_to_the_run(monkeypatch, content) -> None:
+    """The seat refuses only an empty cut answer. The run reads any other the way its
+    synthesis validator does, so the seat cannot refuse an object the validator would
+    use (GPT-6-Astra review, 2026-12-01)."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
     seat = create_openrouter_for_model(SEAT)
 
-    with pytest.raises(RuntimeError) as caught:
-        await _generate(seat, _structured(), _finished(content))
+    response = await _generate(seat, _structured(), _finished(content))
 
-    _assert_refused(caught)
+    assert response.text == content
+    assert response.finish_reason == "length"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content", CUT_OFF)
-async def test_seat_rejects_a_prompt_json_answer_cut_at_the_ceiling(monkeypatch, content) -> None:
-    """The schema rode in the prompt, so the object was owed all the same."""
+@pytest.mark.parametrize(
+    ("content", "used"),
+    [
+        ('{"result": "ok"}\nNotes: the drafts disagreed on the cache lay', True),
+        ('{"result": "cut mid-obj', False),
+    ],
+    ids=["object-then-cut-note", "cut-mid-object"],
+)
+async def test_a_structured_synthesis_cut_is_read_as_the_validator_reads_it(
+    monkeypatch, content: str, used: bool
+) -> None:
+    """A cut structured synthesis answer that still holds an object is used; one that
+    does not fails over as empty_response. Neither is recorded as a kept cut answer."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
+    runner = Orchestrator(
+        [SEAT],
+        OrchestratorConfig(
+            enable_artifacts=False, enable_health_check=False, enable_graceful_degradation=True
+        ),
+    )
+    seat = create_openrouter_for_model(SEAT)
+    runner._execution_plan = {}
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_finished(content))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with patch.object(seat, "_get_client", new_callable=AsyncMock, return_value=client):
+            if used:
+                response = await runner._call_provider(
+                    SEAT, seat, _structured(), phase="synthesis", remaining_providers=0
+                )
+                assert response.text == content
+            else:
+                with pytest.raises(RuntimeError, match="empty_response"):
+                    await runner._call_provider(
+                        SEAT, seat, _structured(), phase="synthesis", remaining_providers=0
+                    )
+
+    assert "cut_answers" not in runner._execution_plan
+
+
+@pytest.mark.asyncio
+async def test_the_refusal_names_the_finish_reason_it_got(monkeypatch) -> None:
+    """A gateway behind OPENROUTER_BASE_URL may pass a provider's own spelling through."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
     seat = create_openrouter_for_model(SEAT)
 
     with pytest.raises(RuntimeError) as caught:
-        await _generate(seat, _prompt_json(), _finished(content))
+        await _generate(seat, _plain(), _finished(None, "max_tokens"))
 
-    _assert_refused(caught)
+    assert "finish_reason=max_tokens" in str(caught.value)
 
 
 @pytest.mark.asyncio
@@ -257,32 +308,38 @@ NO_REASONING = pytest.mark.parametrize(
 
 
 @NO_REASONING
-def test_a_run_asking_for_no_reasoning_lowers_the_seat_to_its_floor(
-    requested: ReasoningConfig,
+@pytest.mark.parametrize(
+    "configured", [{"effort": "medium"}, {"max_tokens": 8000}], ids=["effort", "max-tokens"]
+)
+def test_off_drops_a_seat_reasoning_that_names_no_off_object(
+    requested: ReasoningConfig, configured: dict[str, Any]
 ) -> None:
-    """Dropping the seat's object let Carbon think at its own default depth, the
-    2026-11-23 trap, so ``off`` thought deeper than ``light``. The seat sends its
-    shallowest effort instead."""
-    seat = _seat_from_config({"effort": "medium"})
+    """A model that thinks only when asked (Claude over OpenRouter) is off when no object
+    is sent; a fixed floor turned its thinking on (third pre-push review, 2026-12-01)."""
+    seat = _seat_from_config(configured)
 
     for request in (
         GenerateRequest(prompt="Synthetic test", reasoning=requested),
         _structured(reasoning=requested),
     ):
         body = seat._build_request_body(request)
-        assert body.get("reasoning") == {"effort": "low"}
+        assert "reasoning" not in body
         assert "reasoning_effort" not in body
 
 
 @NO_REASONING
-def test_a_seat_configured_without_an_effort_keeps_its_object(
-    requested: ReasoningConfig,
-) -> None:
-    seat = _seat_from_config({"max_tokens": 8000})
+def test_off_sends_the_seat_reasoning_off_object(requested: ReasoningConfig) -> None:
+    """A model that thinks by default (Gemini Carbon) thinks at its own depth without an
+    object, the 2026-11-23 trap, so its config entry names what off sends."""
+    seat = _seat_from_config({"effort": "medium"}, reasoning_off={"effort": "minimal"})
 
-    body = seat._build_request_body(GenerateRequest(prompt="Synthetic test", reasoning=requested))
-
-    assert body.get("reasoning") == {"max_tokens": 8000}
+    for request in (
+        GenerateRequest(prompt="Synthetic test", reasoning=requested),
+        _structured(reasoning=requested),
+    ):
+        body = seat._build_request_body(request)
+        assert body.get("reasoning") == {"effort": "minimal"}
+        assert "reasoning_effort" not in body
 
 
 def test_a_lower_requested_effort_lowers_the_seat_reasoning() -> None:
@@ -300,20 +357,38 @@ def test_a_lower_requested_effort_lowers_the_seat_reasoning() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "requested",
-    [ReasoningConfig(enabled=True, effort="low"), ReasoningConfig(enabled=False)],
-    ids=["light", "off"],
+    ("requested", "entry", "sent", "action"),
+    [
+        (
+            ReasoningConfig(enabled=True, effort="low"),
+            {"reasoning": {"effort": "medium"}},
+            {"effort": "low"},
+            "transformed",
+        ),
+        (
+            ReasoningConfig(enabled=False),
+            {"reasoning": {"effort": "medium"}, "reasoning_off": {"effort": "low"}},
+            {"effort": "low"},
+            "transformed",
+        ),
+        (ReasoningConfig(enabled=False), {"reasoning": {"effort": "medium"}}, None, "dropped"),
+    ],
+    ids=["light", "off-with-off-object", "off-without"],
 )
-async def test_a_structured_request_sends_and_records_the_lowered_seat_reasoning(
-    monkeypatch, requested: ReasoningConfig
+async def test_a_structured_request_sends_and_records_the_seat_reasoning(
+    monkeypatch,
+    requested: ReasoningConfig,
+    entry: dict[str, Any],
+    sent: dict[str, Any] | None,
+    action: str,
 ) -> None:
     """The compiled request keeps the run's reasoning for the seat, and the run records
-    what the seat really sent instead of claiming the reasoning was dropped."""
+    what the seat really sent, or that it sent nothing."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test")
     runner = Orchestrator(
         [SEAT],
         OrchestratorConfig(
-            provider_configs={SEAT: {"reasoning": {"effort": "medium"}}},
+            provider_configs={SEAT: entry},
             enable_artifacts=False,
             enable_health_check=False,
         ),
@@ -336,11 +411,12 @@ async def test_a_structured_request_sends_and_records_the_lowered_seat_reasoning
                 phase="synthesis",
             )
 
-    assert bodies[0]["reasoning"] == {"effort": "low"}
+    assert bodies[0].get("reasoning") == sent
     compiled = runner._execution_plan["phase_request_compilation"]["synthesis"][0]
     reasoning = [d for d in compiled["decisions"] if d["option"] == "reasoning"]
-    assert [d["action"] for d in reasoning] == ["transformed"], reasoning
-    assert '"low"' in reasoning[0]["detail"]
+    assert [d["action"] for d in reasoning] == [action], reasoning
+    if sent is not None:
+        assert '"low"' in reasoning[0]["detail"]
 
 
 @pytest.mark.asyncio

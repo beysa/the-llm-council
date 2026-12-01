@@ -53,8 +53,9 @@ disables native structured output even for small schemas that would fit under th
 ceiling, and it treats a symptom. A follow-up council (claude-opus-5 +
 gpt-5.6-sol + deepseek-v4-pro, split 2-1 to keep False) converged on the sharper
 point: a docstring calling the guard temporary does not make it temporary. Half
-that gap is now closed in code -- see ``OllamaOutputTruncatedError``, which turns
-a truncated JSON answer into a visible seat failure. The remaining fix is upstream
+that gap is now closed in code -- ``OllamaOutputTruncatedError`` and the
+orchestrator's synthesis check turn an empty or an unreadable truncated answer into a
+visible seat failure. The remaining fix is upstream
 and outside this adapter's scope: derive the output budget from schema size.
 False remains the safer default here only until that lands, because
 True today would ship a seat that silently vanishes on exactly the heavy-schema
@@ -64,7 +65,9 @@ pass ``--max-tokens 24000`` on structured subagents regardless.
 NOTE on ``reasoning_effort``: no sanitizing shim is needed here, unlike Fugu.
 ``ReasoningConfig.effort`` is typed ``Literal["low", "medium", "high", "none"]``
 and Ollama's ``/v1/chat/completions`` accepts ``{low, medium, high, max, none}``
--- a strict superset -- so the base class pass-through is already safe.
+-- a strict superset -- so the base class pass-through is already safe. The one
+addition: ``--reasoning-profile off`` sends ``none``, since without an effort the
+model thinks at its own default depth (owner, 2026-12-01).
 
 NOTE on ``tool_choice``: Ollama's compatibility layer does not support it, so
 ``tool_use`` is reported ``False``. Council drafts do not request tools, and the
@@ -79,7 +82,7 @@ import contextlib
 import os
 import re
 import time
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import httpx
 
@@ -111,13 +114,13 @@ _USAGE_LIMIT_PATTERN = re.compile(r"reached your [a-z -]*usage limit", re.IGNORE
 
 
 class OllamaOutputTruncatedError(UnusableResponseError):
-    """Raised when Ollama stops at the token ceiling with an unusable answer.
+    """Raised when Ollama stops at the token ceiling having answered nothing.
 
-    Unusable means nothing, or an owed JSON object that never closed. It becomes a
-    VISIBLE seat failure rather than a partial object that is scored as if complete.
-    Its message is an ``empty_response`` so that, as the middle hop of a chain, the
-    seat hands over to its next hop at once instead of after a paid retry. A cut
-    free-text answer is returned instead, and the run reports it as degraded.
+    It becomes a VISIBLE seat failure rather than an empty draft. Its message is an
+    ``empty_response`` so that, as the middle hop of a chain, the seat hands over to its
+    next hop at once instead of after a paid retry. Any other cut answer is returned: the
+    orchestrator fails a synthesis answer over when its validator cannot read an object
+    out of it, and reports a kept cut answer as degraded.
     """
 
 
@@ -167,6 +170,17 @@ class OllamaProvider(OpenRouterProvider):
             "Content-Type": "application/json",
         }
 
+    def _build_request_body(self, request: GenerateRequest) -> dict[str, Any]:
+        """The OpenAI-compatible body; reasoning off is sent as ``none``, not left out."""
+        body = super()._build_request_body(request)
+        if (
+            "reasoning_effort" not in body
+            and request.reasoning is not None
+            and not request.reasoning.enabled
+        ):
+            body["reasoning_effort"] = "none"
+        return body
+
     async def generate(
         self, request: GenerateRequest
     ) -> GenerateResponse | AsyncIterator[GenerateResponse]:
@@ -201,18 +215,18 @@ class OllamaProvider(OpenRouterProvider):
                 response=exc.response,
             ) from exc
 
-        # Turn an unusable truncation into an explicit failure. A response cut off at the
-        # token ceiling is still a well-formed HTTP 200 carrying a partial answer, so
-        # without this an empty answer, or an owed JSON object that never closed, flows
-        # onward as though the seat had finished -- the silent-degradation shape a
+        # Turn an empty truncation into an explicit failure. A response cut off at the
+        # token ceiling is still a well-formed HTTP 200, so without this an empty answer
+        # flows onward as though the seat had finished -- the silent-degradation shape a
         # 2026-08-28 council of claude + gpt-5.6-sol + deepseek-v4-pro unanimously
-        # flagged. A cut free-text answer is returned, as by every adapter: the
-        # orchestrator names it and marks the run degraded (owner, 2026-12-01).
+        # flagged. Any other cut answer is returned, as by every adapter: the orchestrator
+        # fails a synthesis answer over when its validator cannot read an object out of
+        # it, and marks the run degraded for a kept one (owner, 2026-12-01).
         # Streaming responses are async iterators whose finish_reason is not knowable here.
         if (
             isinstance(response, GenerateResponse)
             and stopped_at_token_ceiling(response.finish_reason)
-            and cut_answer_is_unusable(request, response)
+            and cut_answer_is_unusable(response)
         ):
             raise OllamaOutputTruncatedError(
                 f"empty_response: Ollama stopped at the token ceiling "

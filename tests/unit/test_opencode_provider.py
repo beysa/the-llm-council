@@ -24,6 +24,7 @@ from llm_council.providers.base import (
     StructuredOutputConfig,
     classify_error,
 )
+from llm_council.providers.compiler import compile_request_for_provider
 from llm_council.providers.opencode import (
     OpenCodeGoProvider,
     OpenCodeKimiProvider,
@@ -202,6 +203,29 @@ def test_effort_is_mapped_to_one_the_model_accepts(model: str, requested: str, s
     assert body["reasoning_effort"] == sent
 
 
+@pytest.mark.parametrize(
+    ("model", "sent"), [("kimi-k3.1-pro", "low"), ("qwen4-max", "low"), ("glm-5.3", "none")]
+)
+def test_off_asks_go_for_the_shallowest_effort_the_model_takes(model: str, sent: str) -> None:
+    """Without an effort the model thinks at its own default depth: on kimi-k3.1-pro that
+    was deeper than high (2026-11-30 probe: 227 reasoning characters against 156)."""
+    request = _request(model=model, reasoning=ReasoningConfig(enabled=False))
+
+    body = OpenCodeGoProvider(api_key="sk-test")._build_request_body(request)
+
+    assert body.get("reasoning_effort") == sent
+
+
+def test_the_compile_record_says_what_off_sends_to_go() -> None:
+    compiled = compile_request_for_provider(
+        "opencode-kimi", _request(reasoning=ReasoningConfig(enabled=False))
+    )
+
+    reasoning = [d for d in compiled.decisions if d.option == "reasoning"]
+    assert [d.action for d in reasoning] == ["transformed"], reasoning
+    assert "shallowest" in reasoning[0].detail
+
+
 @pytest.mark.asyncio
 async def test_a_request_reaches_go_chat_completions() -> None:
     seen: list[httpx.Request] = []
@@ -296,21 +320,12 @@ async def test_a_rejected_key_fails_over_as_auth() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("text", "kwargs"),
-    [
-        ("", {}),
-        ('{"half": "an ans', {"structured_output": SCHEMA}),
-        # Go seats have no structured output: synthesis carries the schema in the prompt.
-        ('{"half": "an ans', {"metadata": {"answer_format": "json"}}),
-    ],
-    ids=["empty", "structured", "prompt-json"],
-)
-async def test_an_unusable_answer_cut_at_the_ceiling_is_an_empty_response(
-    text: str, kwargs: dict[str, object]
+@pytest.mark.parametrize("kwargs", [{}, {"structured_output": SCHEMA}], ids=["plain", "structured"])
+async def test_an_empty_answer_cut_at_the_ceiling_is_an_empty_response(
+    kwargs: dict[str, object],
 ) -> None:
     with pytest.raises(Exception) as excinfo:
-        await _provider(lambda request: _answer(text, finish_reason="length")).generate(
+        await _provider(lambda request: _answer("", finish_reason="length")).generate(
             _request(**kwargs)
         )
     error = excinfo.value
@@ -321,13 +336,20 @@ async def test_an_unusable_answer_cut_at_the_ceiling_is_an_empty_response(
 
 
 @pytest.mark.asyncio
-async def test_a_free_text_answer_cut_at_the_ceiling_is_returned() -> None:
-    """A cut prose answer still reaches the run; the orchestrator warns about the cut."""
-    response = await _provider(
-        lambda request: _answer("half an ans", finish_reason="length")
-    ).generate(_request())
+@pytest.mark.parametrize(
+    ("text", "kwargs"),
+    [("half an ans", {}), ('{"half": "an ans', {"structured_output": SCHEMA})],
+    ids=["prose", "structured"],
+)
+async def test_a_cut_answer_reaches_the_run(text: str, kwargs: dict[str, object]) -> None:
+    """The adapter refuses only an empty cut answer. The run decides about any other: it
+    keeps cut prose and degrades the run, and fails a synthesis answer over when its
+    validator cannot read an object out of it."""
+    response = await _provider(lambda request: _answer(text, finish_reason="length")).generate(
+        _request(**kwargs)
+    )
 
-    assert response.text == "half an ans"
+    assert response.text == text
     assert response.finish_reason == "length"
 
 

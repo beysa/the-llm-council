@@ -543,29 +543,15 @@ def is_one_complete_json_object(text: str | None) -> bool:
         return False
 
 
-def owes_json(request: GenerateRequest) -> bool:
-    """Does the request owe one JSON object, enforced by the API or asked for in the prompt?
+def cut_answer_is_unusable(response: GenerateResponse) -> bool:
+    """Is an answer that stopped at the token ceiling unusable to every caller?
 
-    The orchestrator marks a request whose prompt carries the schema, for an adapter
-    that cannot enforce one, with ``metadata={"answer_format": "json"}``.
+    Only when nothing was answered. Any other cut answer is still the seat's answer,
+    even when the API enforced a JSON object: the adapter returns it and the orchestrator
+    decides (owner, 2026-12-01). It reads a cut synthesis answer the way its validator
+    does and fails over when no object can be read; a kept cut answer degrades the run.
     """
-    return (
-        request.structured_output is not None
-        or request.response_format is not None
-        or (request.metadata or {}).get("answer_format") == "json"
-    )
-
-
-def cut_answer_is_unusable(request: GenerateRequest, response: GenerateResponse) -> bool:
-    """Is an answer that stopped at the token ceiling unusable?
-
-    It is when nothing was answered, or when the request owed one JSON object and it
-    never closed. Any other cut answer is still the seat's answer: every adapter returns
-    it, and the orchestrator names it and marks the run degraded (owner, 2026-12-01).
-    """
-    if not (response.text or "").strip():
-        return True
-    return owes_json(request) and not is_one_complete_json_object(response.text)
+    return not (response.text or "").strip()
 
 
 class DoctorResult(BaseModel):

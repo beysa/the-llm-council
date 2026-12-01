@@ -363,12 +363,15 @@ def _load_provider_configs() -> dict[str, dict[str, Any]]:
           - name: google/gemini-4-carbon
             reasoning:
               effort: medium
+            reasoning_off:
+              effort: low
 
     Returns::
 
         {"openai": {"api_key": "sk-...", "default_model": "gpt-6.1-sol"},
          "gemini": {"api_key": "AIza...", "default_model": "gemini-3.1-pro-preview"},
-         "google/gemini-4-carbon": {"reasoning": {"effort": "medium"}}}
+         "google/gemini-4-carbon": {"reasoning": {"effort": "medium"},
+                                    "reasoning_off": {"effort": "low"}}}
     """
     config = _load_config()
     providers_list = config.get("providers", [])
@@ -392,6 +395,9 @@ def _load_provider_configs() -> dict[str, dict[str, Any]]:
         # reasoning budget: a native adapter has no such kwarg and would fail to start.
         if "/" in name and isinstance(entry.get("reasoning"), dict):
             kwargs["reasoning"] = dict(entry["reasoning"])
+        # What the seat sends when the run asks for no reasoning (see seat_reasoning_object).
+        if "/" in name and isinstance(entry.get("reasoning_off"), dict):
+            kwargs["reasoning_off"] = dict(entry["reasoning_off"])
         if kwargs:
             result[name] = kwargs
     return result

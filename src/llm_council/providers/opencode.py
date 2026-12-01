@@ -191,9 +191,14 @@ class OpenCodeGoProvider(OpenRouterProvider):
         """The OpenAI-compatible body, with the effort mapped to one the model accepts."""
         body = super()._build_request_body(request)
         effort = body.get("reasoning_effort")
+        if effort is None and request.reasoning is not None and not request.reasoning.enabled:
+            # --reasoning-profile off: without an effort the model thinks at its own
+            # default depth, deeper than high on kimi-k3.1-pro (2026-11-30 probe), so ask
+            # for none and let the table below map it to the shallowest listed level.
+            effort = "none"
         supported = _MODEL_EFFORTS.get(str(body.get("model")))
-        if isinstance(effort, str) and supported:
-            body["reasoning_effort"] = _nearest_effort(effort, supported)
+        if isinstance(effort, str):
+            body["reasoning_effort"] = _nearest_effort(effort, supported) if supported else effort
         return body
 
     def _usage_url(self) -> str:
@@ -280,7 +285,7 @@ class OpenCodeGoProvider(OpenRouterProvider):
         if (
             isinstance(response, GenerateResponse)
             and stopped_at_token_ceiling(response.finish_reason)
-            and cut_answer_is_unusable(request, response)
+            and cut_answer_is_unusable(response)
         ):
             model = response.model or request.model or self._default_model
             raise UnusableResponseError(
