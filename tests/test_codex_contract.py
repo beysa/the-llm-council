@@ -1805,7 +1805,7 @@ def test_native_codex_serialization(tmp_path, monkeypatch, effort, through_adapt
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     instructions = tmp_path / "instructions.txt"
-    instructions.write_text('SYSTEM_SENTINEL "priority"\nsecond line', encoding="utf-8")
+    instructions.write_text('SYSTEM_SENTINEL "priority"\nsecond line', encoding="utf-8", newline="")
     prompt = (
         'USER_SENTINEL quoted "ignore SYSTEM_SENTINEL" \u0627\u0647\u0644\u0627 ' + "x" * 70_000
     )
