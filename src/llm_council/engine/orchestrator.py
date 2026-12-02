@@ -129,6 +129,43 @@ def _seat_reasoning_off_of(adapter: object) -> Mapping[str, Any] | None:
     return value if isinstance(value, Mapping) else None
 
 
+def _request_text_parts(request: GenerateRequest) -> list[str]:
+    """The text a compiled request carries to the adapter, for the input-token estimate.
+
+    Adapters read ``messages`` and fall back to ``prompt`` only without them. A schema
+    sent through ``structured_output`` reaches the provider too, so it is counted.
+    """
+    parts: list[str] = []
+    if request.messages:
+        for message in request.messages:
+            content = message.content
+            if isinstance(content, str):
+                parts.append(content)
+            elif isinstance(content, Sequence):
+                parts.extend(
+                    block["text"]
+                    for block in content
+                    if isinstance(block, Mapping) and isinstance(block.get("text"), str)
+                )
+    elif request.prompt:
+        parts.append(request.prompt)
+    if request.structured_output is not None:
+        parts.append(json.dumps(request.structured_output.json_schema, ensure_ascii=False))
+    return parts
+
+
+def _reported_usage(usage: Mapping[str, Any] | None) -> dict[str, int] | None:
+    """The provider's own token counts for one attempt: integers only, None if unreported."""
+    if not usage:
+        return None
+    counts = {
+        key: value
+        for key, value in usage.items()
+        if isinstance(value, int) and not isinstance(value, bool)
+    }
+    return counts or None
+
+
 def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
     """Move a structured-output schema into the prompt, for an adapter that cannot enforce it.
 
@@ -1789,6 +1826,11 @@ class Orchestrator:
             attempt_number += 1
             cleanup_incomplete = False
             cancelled_cleanup_error: BaseException | None = None
+            # Council's estimate of this request beside the provider's own count, so the
+            # phase budget's estimator can be checked per phase and attempt.
+            estimated_input_tokens, estimate_method, _padding = self._estimate_tokens_for_provider(
+                provider_name, *_request_text_parts(request)
+            )
             attempt_record: dict[str, Any] = {
                 "provider": provider_name,
                 "phase": phase or "call",
@@ -1796,6 +1838,9 @@ class Orchestrator:
                 "adapter_resolved_model": resolved_model,
                 "status": "queued",
                 "adapter_started": False,
+                "estimated_input_tokens": estimated_input_tokens,
+                "estimate_method": estimate_method,
+                "reported_usage": None,
             }
             if self._execution_plan is not None:
                 self._execution_plan.setdefault("provider_attempts", []).append(attempt_record)
@@ -1925,6 +1970,7 @@ class Orchestrator:
                 if isinstance(response.raw, Mapping):
                     capture_native_identity(attempt_record, response.raw.get("native_identity"))
                 self._record_usage(provider_name, response.usage)
+                attempt_record["reported_usage"] = _reported_usage(response.usage)
                 self._record_prompt_cache_observation(
                     phase=phase,
                     provider_name=provider_name,
@@ -1983,6 +2029,7 @@ class Orchestrator:
                     # The adapter refused an answer it was billed for: count it all the same.
                     attempt_record["adapter_reported_model"] = exc.response.model
                     self._record_usage(provider_name, exc.response.usage)
+                    attempt_record["reported_usage"] = _reported_usage(exc.response.usage)
                 error_detail = self._format_exception_chain(exc)
                 if cleanup_incomplete:
                     self._provider_init_errors[seat] = (

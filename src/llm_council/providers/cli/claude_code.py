@@ -115,8 +115,10 @@ def _normalize_usage(raw_usage: Any) -> dict[str, int] | None:
     if not isinstance(raw_usage, dict):
         return None
     try:
-        input_tokens = int(raw_usage.get("input_tokens", 0) or 0) + int(
-            raw_usage.get("cache_read_input_tokens", 0) or 0
+        # Every input token: uncached, written to the prompt cache, or read from it.
+        input_tokens = sum(
+            int(raw_usage.get(key, 0) or 0)
+            for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
         )
         output_tokens = int(raw_usage.get("output_tokens", 0) or 0)
     except (TypeError, ValueError, OverflowError) as exc:
