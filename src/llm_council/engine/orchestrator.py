@@ -74,7 +74,10 @@ from llm_council.providers.base import (
     is_one_complete_json_object,
     stopped_at_token_ceiling,
 )
-from llm_council.providers.compiler import compile_request_for_provider
+from llm_council.providers.compiler import (
+    UNENFORCED_MAX_TOKENS_IDENTITIES,
+    compile_request_for_provider,
+)
 from llm_council.providers.concurrency import provider_call_slot
 from llm_council.providers.registry import get_registry, provider_identity
 from llm_council.schemas import load_schema
@@ -2130,7 +2133,7 @@ class Orchestrator:
         base_request = request
         compiled = compile_request_for_provider(
             provider_name,
-            request,
+            self._with_seat_output_ceiling(provider_name, request),
             seat_reasoning=_seat_reasoning_of(adapter),
             seat_reasoning_off=_seat_reasoning_off_of(adapter),
         )
@@ -2184,6 +2187,10 @@ class Orchestrator:
                 "adapter_started": False,
                 "estimated_input_tokens": estimated_input_tokens,
                 "estimate_method": estimate_method,
+                # The output ceiling this attempt sends, after the seat's own ceiling and
+                # compilation (None: not sent or not enforced by the adapter). The phase
+                # metrics record the phase ceiling, not this one.
+                "max_tokens": request.max_tokens,
                 "reported_usage": None,
             }
             if self._execution_plan is not None:
@@ -2476,7 +2483,7 @@ class Orchestrator:
                                 failover_request = _inline_structured_output(failover_request)
                             compiled = compile_request_for_provider(
                                 hop_name,
-                                failover_request,
+                                self._with_seat_output_ceiling(hop_name, failover_request),
                                 seat_reasoning=_seat_reasoning_of(hop_adapter),
                                 seat_reasoning_off=_seat_reasoning_off_of(hop_adapter),
                             )
@@ -3401,6 +3408,55 @@ class Orchestrator:
             "budget_source": identity if identity in _PROVIDER_BUDGET_REGISTRY else "default",
         }
 
+    def _seat_output_ceiling(self, provider_name: str) -> int | None:
+        """The seat's own output ceiling, ``max_output_tokens`` in its config.yaml budget.
+
+        It replaces the phase or ``--max-tokens`` ceiling in every phase. A seat that
+        thinks inside ``max_tokens`` with an effort that is a thinking level, not a cap
+        (Gemini 4 Carbon), can spend a whole phase ceiling thinking and answer nothing
+        (owner, 2026-12-02). It applies only where the critique/synthesis input budget
+        reserves it: the same block must be a complete budget (``_configured_budget``) and
+        the ceiling smaller than its context window. So the bounded runtime profile keeps
+        its caps, and an incomplete block sends no ceiling it does not reserve.
+        """
+
+        raw = self._config.provider_budgets.get(provider_name)
+        if (
+            not isinstance(raw, Mapping)
+            or self._configured_budget(provider_name, "synthesis") is None
+        ):
+            return None
+        return self._declared_output_ceiling(provider_name, raw)
+
+    def _declared_output_ceiling(self, provider_name: str, raw: Mapping[str, Any]) -> int | None:
+        """``max_output_tokens`` as declared, checked on its own.
+
+        A native CLI seat that enforces no output limit (claude, codex) has none: its
+        input budget would shrink for nothing.
+        """
+
+        if self._provider_identity(provider_name) in UNENFORCED_MAX_TOKENS_IDENTITIES:
+            return None
+        value = raw.get("max_output_tokens")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        # A YAML integer can be too large for a float: never pass one to isfinite.
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if value < 1:
+            return None
+        return int(value)
+
+    def _with_seat_output_ceiling(
+        self, provider_name: str, request: GenerateRequest
+    ) -> GenerateRequest:
+        """The request with the seat's own output ceiling, if it names one."""
+
+        ceiling = self._seat_output_ceiling(provider_name)
+        if ceiling is None or request.max_tokens == ceiling:
+            return request
+        return request.model_copy(update={"max_tokens": ceiling})
+
     def _configured_budget(self, provider_name: str, phase: str | None) -> dict[str, Any] | None:
         """The seat's own critique/synthesis budget from config.yaml, if it applies.
 
@@ -3447,7 +3503,12 @@ class Orchestrator:
             "critique": self._config.max_critique_tokens,
             "synthesis": self._config.max_synthesis_tokens,
         }
-        reserve = self._phase_max_tokens(defaults[phase], phase=phase)
+        declared = self._declared_output_ceiling(provider_name, raw)
+        # A seat ceiling as large as the window leaves no input: keep the built-in table.
+        # The int-to-float comparison is exact, so a huge YAML integer cannot overflow.
+        if declared is not None and declared >= window:
+            return None
+        reserve = declared or self._phase_max_tokens(defaults[phase], phase=phase)
         available = (window - reserve - overhead) * (1 - margin)
         return {
             "safe_input_tokens": max(int(min(cap, available)), 1),

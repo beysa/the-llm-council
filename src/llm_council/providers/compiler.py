@@ -44,6 +44,9 @@ from llm_council.providers.openrouter import (
 from llm_council.providers.registry import provider_identity
 from llm_council.providers.vertex import CLAUDE_MODEL_PREFIXES
 
+# Native CLI seats with no verified whole-generation output limit: max_tokens is dropped.
+UNENFORCED_MAX_TOKENS_IDENTITIES = frozenset({"claude", "codex"})
+
 CompilationAction = Literal[
     "supported",
     "transformed",
@@ -465,7 +468,7 @@ def compile_request_for_provider(
                 "default depth",
             )
 
-    if identity in {"claude", "codex"} and compiled.max_tokens is not None:
+    if identity in UNENFORCED_MAX_TOKENS_IDENTITIES and compiled.max_tokens is not None:
         update(max_tokens=None)
         decide(
             "max_tokens",

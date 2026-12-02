@@ -418,6 +418,12 @@ def _load_provider_budgets() -> dict[str, dict[str, Any]]:
               chars_per_token: 3.31
               cli_overhead_tokens: 4000
               practical_cap_tokens: 60000
+
+    An optional ``max_output_tokens`` is the seat's own output ceiling, sent in every
+    phase in place of the phase or ``--max-tokens`` ceiling, except on the claude and
+    codex CLI seats, which enforce none. It applies only in a complete block (a valid
+    ``context_window_tokens`` and ``chars_per_token``) and below that window, where the
+    critique/synthesis input budget reserves it (``Orchestrator._seat_output_ceiling``).
     """
     config = _load_config()
     providers_list = config.get("providers", [])
