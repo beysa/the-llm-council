@@ -15,7 +15,13 @@ def invoke(tmp_path, monkeypatch, mock_provider, valid_json_response):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LLM_COUNCIL_LOCK_DIR", str(tmp_path / "locks"))
     config = tmp_path / "config.yaml"
-    config.write_text("defaults:\n  providers: [mock]\n  max_retries: 1\n")
+    # The seat has a realistic critique/synthesis budget, so these tests see only the
+    # --files character limit, not a prompt-budget cut.
+    config.write_text(
+        "defaults:\n  providers: [mock]\n  max_retries: 1\n"
+        "providers:\n  - name: mock\n    budget:\n"
+        "      context_window_tokens: 200000\n      chars_per_token: 3.0\n"
+    )
     response = json.loads(valid_json_response)
     response["implementation_title"] = "Synthetic implementation"
     mock_provider._response_text = json.dumps(response)
@@ -78,6 +84,8 @@ def test_truncation_warnings_are_in_degradation_report(invoke, tmp_path, enable_
     (tmp_path / "config.yaml").write_text(
         "defaults:\n  providers: [mock]\n  max_retries: 1\n"
         f"  enable_degradation: {str(enable_degradation).lower()}\n"
+        "providers:\n  - name: mock\n    budget:\n"
+        "      context_window_tokens: 200000\n      chars_per_token: 3.0\n"
     )
     reference = tmp_path / "reference.txt"
     reference.write_text("x" * 50_001)

@@ -132,8 +132,8 @@ def _seat_reasoning_off_of(adapter: object) -> Mapping[str, Any] | None:
 def _request_text_parts(request: GenerateRequest) -> list[str]:
     """The text a compiled request carries to the adapter, for the input-token estimate.
 
-    Adapters read ``messages`` and fall back to ``prompt`` only without them. A schema
-    sent through ``structured_output`` reaches the provider too, so it is counted.
+    Adapters read ``messages`` and fall back to ``prompt`` only without them. A native
+    ``structured_output`` schema is counted by ``Orchestrator._estimate_input_tokens``.
     """
     parts: list[str] = []
     if request.messages:
@@ -149,8 +149,6 @@ def _request_text_parts(request: GenerateRequest) -> list[str]:
                 )
     elif request.prompt:
         parts.append(request.prompt)
-    if request.structured_output is not None:
-        parts.append(json.dumps(request.structured_output.json_schema, ensure_ascii=False))
     return parts
 
 
@@ -164,6 +162,214 @@ def _reported_usage(usage: Mapping[str, Any] | None) -> dict[str, int] | None:
         if isinstance(value, int) and not isinstance(value, bool)
     }
     return counts or None
+
+
+def _strip_json_fence(text: str) -> str:
+    """Drop one outer Markdown code fence (```json ... ```) around a whole draft."""
+
+    stripped = text.strip()
+    if stripped.startswith("```") and stripped.endswith("```") and "\n" in stripped:
+        body = stripped[stripped.index("\n") + 1 : -3]
+        return body.strip()
+    return stripped
+
+
+def _fit_free_text(text: str, limit: int) -> tuple[str, dict[str, Any]]:
+    """Shorten free text to at most ``limit`` chars: head, kept middle lines, tail.
+
+    The head and tail keep 35 % and 45 % of the space; the middle share keeps the
+    omitted middle's headings, numbered items and verdict/risk lines, in order, and
+    marks what was left out. Whatever those lines do not use goes back to head and tail.
+    """
+
+    if len(text) <= limit:
+        return text, {"omitted_middle_chars": 0, "kept_skeleton_lines": 0}
+    open_marker = "\n[... {} chars omitted from middle; {} key lines kept ...]\n"
+    close_marker = "\n[... end of omitted middle ...]\n"
+    reserve = len(open_marker.format(len(text), 999)) + len(close_marker)
+    usable = limit - reserve
+    if usable <= 0:
+        return text[:limit], {"omitted_middle_chars": len(text) - limit, "kept_skeleton_lines": 0}
+
+    head_end = int(usable * _FIT_HEAD_SHARE)
+    tail_start = len(text) - int(usable * _FIT_TAIL_SHARE)
+    skeleton_budget = usable - head_end - (len(text) - tail_start)
+    picked: list[tuple[int, int, str]] = []
+    used = 0
+    offset = head_end
+    for line in text[head_end:tail_start].splitlines(keepends=True):
+        start = offset
+        offset += len(line)
+        content = line.strip()
+        if not content or not _FIT_SKELETON_LINE.search(content):
+            continue
+        rendered = content[:_FIT_SKELETON_LINE_CHARS] + "\n"
+        if used + len(rendered) > skeleton_budget:
+            break
+        picked.append((start, offset, rendered))
+        used += len(rendered)
+
+    # Space the kept lines do not use goes back to head and tail in the same ratio.
+    spare = skeleton_budget - used
+    head_end += int(spare * _FIT_HEAD_SHARE / (_FIT_HEAD_SHARE + _FIT_TAIL_SHARE))
+    tail_start -= spare - int(spare * _FIT_HEAD_SHARE / (_FIT_HEAD_SHARE + _FIT_TAIL_SHARE))
+    kept = [rendered for start, end, rendered in picked if start >= head_end and end <= tail_start]
+    omitted = tail_start - head_end
+    if omitted <= 0:
+        return text[:limit], {"omitted_middle_chars": len(text) - limit, "kept_skeleton_lines": 0}
+    result = (
+        text[:head_end]
+        + open_marker.format(omitted, len(kept))
+        + "".join(kept)
+        + close_marker
+        + text[tail_start:]
+    )
+    return result[:limit], {"omitted_middle_chars": omitted, "kept_skeleton_lines": len(kept)}
+
+
+def _fit_structured(payload: Mapping[str, Any], limit: int) -> str | None:
+    """Shrink a JSON draft by priority: verdicts, blocking and critical/high items, dissent.
+
+    Returns compact JSON of at most ``limit`` chars, or None when even the top-priority
+    fields do not fit. Dropped list items and fields are counted under ``_omitted``.
+    """
+
+    ordered: list[tuple[str, Any]] = []
+    for key in _FIT_PRIORITY_KEYS:
+        if key in payload:
+            ordered.append((key, payload[key]))
+    deferred: list[tuple[str, Any]] = []
+    for key in _FIT_SEVERITY_LISTS:
+        value = payload.get(key)
+        if not isinstance(value, list):
+            continue
+        high = [
+            item
+            for item in value
+            if isinstance(item, Mapping)
+            and str(item.get("severity") or item.get("impact") or "").lower() in _FIT_HIGH_SEVERITY
+        ]
+        rest = [item for item in value if not any(item is kept for kept in high)]
+        ordered.append((key, high))
+        deferred.append((key, rest))
+    if "dissent" in payload:
+        ordered.append(("dissent", payload["dissent"]))
+    handled = {key for key, _ in ordered}
+    deferred.extend((key, value) for key, value in payload.items() if key not in handled)
+
+    result: dict[str, Any] = {}
+    omitted: dict[str, int | str] = {}
+
+    def fits(candidate: Mapping[str, Any]) -> bool:
+        # Keep room for omission notes added after this check.
+        body = dict(candidate)
+        if omitted:
+            body["_omitted"] = omitted
+        return len(json.dumps(body, ensure_ascii=False)) <= limit - 64
+
+    for key, value in ordered:
+        trial = dict(result)
+        trial[key] = list(value) if isinstance(value, list) else value
+        if not fits(trial):
+            return None
+        result = trial
+    for key, value in deferred:
+        if isinstance(value, list):
+            for item in value:
+                trial = dict(result)
+                trial[key] = [*result.get(key, []), item]
+                if fits(trial):
+                    result = trial
+                else:
+                    omitted[key] = int(omitted.get(key, 0)) + 1
+            continue
+        trial = dict(result)
+        trial[key] = value
+        if fits(trial):
+            result = trial
+            continue
+        omitted[key] = "truncated"
+        if isinstance(value, str) and len(value) > 200:
+            for size in (2000, 800, 200):
+                trial[key] = value[:size] + " [... truncated]"
+                if fits(trial):
+                    result = trial
+                    break
+        if key not in result:
+            omitted[key] = "dropped"
+    # A result that keeps no source value (only empty lists or omission notes) carries
+    # no evidence: let free-text fitting keep the draft's head and tail instead.
+    if not any(value not in (None, "", [], {}) for value in result.values()):
+        return None
+    body = dict(result)
+    if omitted:
+        body["_omitted"] = omitted
+    rendered = json.dumps(body, ensure_ascii=False)
+    return rendered if len(rendered) <= limit else None
+
+
+def _fit_one(text: str, limit: int) -> tuple[str, str, dict[str, Any]]:
+    """Shorten one over-long text: by JSON priority when it parses, else head/middle/tail."""
+
+    candidate = _strip_json_fence(text)
+    if candidate.startswith("{"):
+        try:
+            payload = json.loads(candidate)
+            fitted = _fit_structured(payload, limit) if isinstance(payload, Mapping) else None
+        except (ValueError, RecursionError):
+            # Not JSON, or nested too deep to parse or re-serialize: fit it as text.
+            fitted = None
+        if fitted is not None:
+            return fitted, "structured_priority", {}
+    fitted_text, details = _fit_free_text(text, limit)
+    return fitted_text, "fair_share_head_tail", details
+
+
+def _fit_texts(
+    texts: Mapping[str, str], budget_chars: int
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Fit texts into ``budget_chars`` by max-min fair share.
+
+    A text shorter than its share is kept byte for byte and its unused share goes to
+    the rest; only texts longer than the final share are shortened, each to that share.
+    """
+
+    stripped = {name: text.strip() for name, text in texts.items()}
+    lengths = {name: len(text) for name, text in stripped.items() if text}
+    cap: float | None = None
+    if sum(lengths.values()) > budget_chars:
+        remaining = float(max(budget_chars, 0))
+        ordered = sorted(lengths.items(), key=lambda item: item[1])
+        for index, (_name, length) in enumerate(ordered):
+            share = remaining / (len(ordered) - index)
+            if length <= share:
+                remaining -= length
+                continue
+            cap = share
+            break
+    fitted: dict[str, str] = {}
+    report: list[dict[str, Any]] = []
+    for name, text in stripped.items():
+        if not text:
+            fitted[name] = text
+            continue
+        details: dict[str, Any] = {}
+        if cap is None or len(text) <= cap:
+            fitted[name] = text
+            strategy = "unabridged"
+        else:
+            fitted[name], strategy, details = _fit_one(text, int(cap))
+            details = {"share_chars": int(cap), **details}
+        report.append(
+            {
+                "provider": name,
+                "original_chars": len(text),
+                "delivered_chars": len(fitted[name]),
+                "strategy": strategy,
+                **details,
+            }
+        )
+    return fitted, report
 
 
 def _inline_structured_output(request: GenerateRequest) -> GenerateRequest:
@@ -196,6 +402,40 @@ _CHUNKING_TARGET_CHARS = 60_000
 _CHUNKED_DRAFT_MAX_TOKENS = 900
 _LARGE_SINGLE_RUN_WARNING_TOKENS = 12_000
 _DEFAULT_ESTIMATE_METHOD = "chars_div_4_padded"
+# A seat's config.yaml budget block applies to these phases only; draft chunking keeps
+# the built-in table. Defaults for its optional keys (owner, 2026-12-02).
+_CONFIGURED_BUDGET_PHASES = ("critique", "synthesis")
+# Key of the critique text in synthesis's fitted pool (never a provider name).
+_FIT_CRITIQUE_KEY = ":critique"
+_DEFAULT_PRACTICAL_CAP_TOKENS = 60_000
+_DEFAULT_BUDGET_SAFETY_MARGIN = 0.1
+# Fitted compaction of one over-long free-text draft: head, kept middle lines, tail
+# (owner, 2026-12-02). Lines from the omitted middle that look like a heading, a
+# numbered item or a verdict/risk keyword are kept in the middle share.
+_FIT_HEAD_SHARE = 0.35
+_FIT_TAIL_SHARE = 0.45
+_FIT_SKELETON_LINE = re.compile(
+    r"^\s*(#{1,6}\s|\d+[.)]\s|[-*]\s+\*\*)"
+    r"|critical|blocking|blocker|\bhigh\b|\brisk|dissent|recommend|verdict|conclusion"
+    r"|sonuç|öneri|itiraz|karar",
+    re.IGNORECASE,
+)
+_FIT_SKELETON_LINE_CHARS = 240
+# The smallest share worth fitting a shortened text into; below it the fixed profiles
+# take over.
+_FIT_MIN_TEXT_CHARS = 200
+# JSON draft keys kept first, in this order, when a structured draft must shrink.
+_FIT_PRIORITY_KEYS = (
+    "verdict",
+    "decision",
+    "recommendation",
+    "conclusion",
+    "summary",
+    "review_summary",
+    "blocking_issues",
+)
+_FIT_SEVERITY_LISTS = ("issues", "findings", "vulnerabilities", "risks")
+_FIT_HIGH_SEVERITY = frozenset({"critical", "high", "blocking", "blocker"})
 _CACHE_USAGE_KEYS = (
     "cache_read_tokens",
     "cache_creation_tokens",
@@ -480,6 +720,14 @@ class OrchestratorConfig(BaseModel):
     provider_configs: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
         description=("Per-provider constructor kwargs keyed by name."),
+    )
+    provider_budgets: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description=(
+            "Per-seat critique/synthesis input budgets keyed by provider name: "
+            "context_window_tokens, chars_per_token, cli_overhead_tokens, "
+            "practical_cap_tokens, safety_margin and their sources."
+        ),
     )
     system_context: str | None = Field(
         default=None,
@@ -1361,6 +1609,15 @@ class Orchestrator:
                     max_findings=profile.get("max_findings"),
                     omit_schema=bool(profile.get("omit_schema")),
                 ),
+                # Chunked review findings are rendered instead of drafts; those keep the
+                # fixed profiles.
+                fit_texts=None if self._has_chunk_handoffs() else drafts,
+                fit_builder=lambda fitted: self._format_critique_prompt(
+                    self._task or "",
+                    dict(fitted),
+                    context_override=self._phase_context_override,
+                    excerpt_limit=2**31 - 1,
+                ),
             )
             if prompt_meta.get("over_budget"):
                 skipped_over_budget = True
@@ -1393,7 +1650,9 @@ class Orchestrator:
                 max_tokens=request.max_tokens,
                 timeout_seconds=request.timeout_seconds,
                 raw_source_chars=self._prepared_context_metadata.get("raw_source_chars", 0),
-                evidence_pack_chars=self._phase_evidence_chars(drafts, prompt_meta["profile"]),
+                evidence_pack_chars=self._phase_evidence_chars(
+                    drafts, prompt_meta["profile"], fit_report=prompt_meta.get("fit_report")
+                ),
             )
             try:
                 response = await self._call_provider(
@@ -1500,11 +1759,64 @@ class Orchestrator:
                         omit_context=bool(profile.get("omit_context")),
                     )
 
+                def _build_fitted_synthesis_prompt(
+                    fitted: Mapping[str, str],
+                    *,
+                    _errors: tuple[str, ...] = tuple(errors),
+                    _use_raw_drafts: bool = use_raw_drafts,
+                    _inline_schema: bool = not supports_structured_output,
+                ) -> str:
+                    return self._format_synthesis_prompt(
+                        task=self._task or "",
+                        drafts={
+                            name: text for name, text in fitted.items() if name != _FIT_CRITIQUE_KEY
+                        },
+                        critique=fitted.get(_FIT_CRITIQUE_KEY, ""),
+                        schema=schema,
+                        errors=_errors,
+                        context_override=self._phase_context_override,
+                        use_raw_drafts=_use_raw_drafts,
+                        excerpt_limit=2**31 - 1,
+                        inline_schema=_inline_schema,
+                    )
+
+                # Drafts and the critique share one fitted budget; chunked review findings,
+                # rendered instead of drafts, keep the fixed profiles.
+                synthesis_fit_texts = (
+                    None
+                    if self._has_chunk_handoffs() and not use_raw_drafts
+                    else {**drafts, _FIT_CRITIQUE_KEY: critique}
+                )
+
+                structured_config = (
+                    StructuredOutputConfig(
+                        json_schema=schema or {},
+                        name=self._subagent_name or "council_output",
+                        strict=True,
+                    )
+                    if supports_structured_output
+                    else None
+                )
+                # The schema the adapter receives natively, after provider compilation:
+                # the budget gate and the phase metrics count what is sent.
+                native_schema = self._compiled_native_schema(
+                    provider_name,
+                    adapter,
+                    GenerateRequest(
+                        model=self._model_override(provider_name),
+                        messages=[Message(role="system", content=system_prompt)],
+                        reasoning=self._reasoning,
+                        structured_output=structured_config,
+                    ),
+                )
                 user_prompt, prompt_meta = self._select_prompt_profile(
                     provider_name=provider_name,
                     phase="synthesis",
                     system_prompt=system_prompt,
                     prompt_builder=_build_synthesis_prompt,
+                    structured_schema=native_schema,
+                    fit_texts=synthesis_fit_texts,
+                    fit_builder=_build_fitted_synthesis_prompt,
                 )
                 if prompt_meta.get("over_budget"):
                     last_error = RuntimeError(
@@ -1532,12 +1844,8 @@ class Orchestrator:
                     reasoning=self._reasoning,
                 )
 
-                if supports_structured_output:
-                    request.structured_output = StructuredOutputConfig(
-                        json_schema=schema or {},
-                        name=self._subagent_name or "council_output",
-                        strict=True,
-                    )
+                if structured_config is not None:
+                    request.structured_output = structured_config
                 total_attempts += 1
                 self._record_phase_prompt_metrics(
                     "synthesis",
@@ -1547,6 +1855,7 @@ class Orchestrator:
                     max_tokens=request.max_tokens,
                     timeout_seconds=request.timeout_seconds,
                     structured_output=request.structured_output is not None,
+                    structured_schema=native_schema,
                     attempt=total_attempts,
                     raw_source_chars=self._prepared_context_metadata.get("raw_source_chars", 0),
                     evidence_pack_chars=self._phase_evidence_chars(
@@ -1554,6 +1863,7 @@ class Orchestrator:
                         prompt_meta["profile"],
                         critique=critique,
                         use_raw_drafts=use_raw_drafts,
+                        fit_report=prompt_meta.get("fit_report"),
                     ),
                 )
 
@@ -1828,8 +2138,15 @@ class Orchestrator:
             cancelled_cleanup_error: BaseException | None = None
             # Council's estimate of this request beside the provider's own count, so the
             # phase budget's estimator can be checked per phase and attempt.
-            estimated_input_tokens, estimate_method, _padding = self._estimate_tokens_for_provider(
-                provider_name, *_request_text_parts(request)
+            estimated_input_tokens, estimate_method, _padding = self._estimate_input_tokens(
+                provider_name,
+                _request_text_parts(request),
+                structured_schema=(
+                    request.structured_output.json_schema
+                    if request.structured_output is not None
+                    else None
+                ),
+                phase=phase,
             )
             attempt_record: dict[str, Any] = {
                 "provider": provider_name,
@@ -2099,29 +2416,62 @@ class Orchestrator:
                         # written, but nothing ever acted on it, so the decision was
                         # recorded in the report and then dropped. This is where a
                         # dead seat is actually replaced.
-                        swapped = self._activate_fallback_provider(
-                            failed_provider=provider_name,
-                            fallback_name=decision.fallback_provider,
-                            phase=phase_label,
-                            reason=decision.reason,
-                            seat=seat,
-                        )
-                        if swapped is not None:
-                            provider_name, adapter = swapped
-                            tried_providers.add(provider_name)
+                        failed_hop = provider_name
+                        next_hop: str | None = decision.fallback_provider
+                        over_budget: str | None = None
+                        switched = False
+                        while next_hop is not None and next_hop not in tried_providers:
+                            effective_key = f"{phase_label}:{seat}"
+                            previous_effective = self._effective_providers.get(effective_key)
+                            swapped = self._activate_fallback_provider(
+                                failed_provider=failed_hop,
+                                fallback_name=next_hop,
+                                phase=phase_label,
+                                reason=decision.reason,
+                                seat=seat,
+                            )
+                            if swapped is None:
+                                break
+                            hop_name, hop_adapter = swapped
+                            tried_providers.add(hop_name)
                             # The request still carries the DEAD seat's model id
                             # (set from _model_override at build time). Left alone,
                             # an OpenRouter failover is asked for e.g.
                             # "claude-opus-5", which is not a valid OpenRouter id,
                             # and the fallback 400s instead of rescuing the run.
                             failover_request = base_request.model_copy(
-                                update={"model": self._failover_model_for(provider_name)}
+                                update={"model": self._failover_model_for(hop_name)}
                             )
                             if (
                                 failover_request.structured_output is not None
-                                and not await adapter.supports("structured_output")
+                                and not await hop_adapter.supports("structured_output")
                             ):
                                 failover_request = _inline_structured_output(failover_request)
+                            compiled = compile_request_for_provider(
+                                hop_name,
+                                failover_request,
+                                seat_reasoning=_seat_reasoning_of(hop_adapter),
+                                seat_reasoning_off=_seat_reasoning_off_of(hop_adapter),
+                            )
+                            # The prompt was fitted to the seat's budget, not this hop's:
+                            # check the compiled request against the hop's own envelope
+                            # before the hop is recorded or sent. An over-budget hop is
+                            # skipped for the next untried hop of the chain.
+                            over_budget = self._failover_over_budget(
+                                seat=seat,
+                                provider_name=hop_name,
+                                phase=phase,
+                                request=compiled.request,
+                            )
+                            if over_budget is not None:
+                                if previous_effective is None:
+                                    self._effective_providers.pop(effective_key, None)
+                                else:
+                                    self._effective_providers[effective_key] = previous_effective
+                                failed_hop = hop_name
+                                next_hop = self._config.fallback_providers.get(hop_name)
+                                continue
+                            provider_name, adapter = hop_name, hop_adapter
                             # So would every attempt record from here on: they name the
                             # model the failover is asked for, not the seat's.
                             requested_model = failover_request.model
@@ -2136,12 +2486,6 @@ class Orchestrator:
                                 reason=decision.reason,
                                 error=error_detail,
                             )
-                            compiled = compile_request_for_provider(
-                                provider_name,
-                                failover_request,
-                                seat_reasoning=_seat_reasoning_of(adapter),
-                                seat_reasoning_off=_seat_reasoning_off_of(adapter),
-                            )
                             self._record_request_compilation(
                                 phase=phase,
                                 provider_name=provider_name,
@@ -2151,7 +2495,15 @@ class Orchestrator:
                             prompt_cache_forwarded = bool(
                                 request.prompt_cache and request.prompt_cache.enabled
                             )
+                            switched = True
+                            break
+                        if switched:
                             continue
+                        if over_budget is not None:
+                            # The last hop tried was over its budget and no untried
+                            # hop is left: the seat is lost with that reason.
+                            self._provider_init_errors[seat] = over_budget
+                            raise RuntimeError(over_budget) from exc
 
                 # Under the seat, not the hop: a hop may also be a seat of this run, and
                 # that seat did not fail.
@@ -3018,11 +3370,83 @@ class Orchestrator:
             "budget_source": identity if identity in _PROVIDER_BUDGET_REGISTRY else "default",
         }
 
-    def _estimate_tokens_for_provider(
-        self, provider_name: str, *parts: str
-    ) -> tuple[int, str, float]:
-        """Estimate input tokens using a provider-aware padded heuristic."""
+    def _configured_budget(self, provider_name: str, phase: str | None) -> dict[str, Any] | None:
+        """The seat's own critique/synthesis budget from config.yaml, if it applies.
 
+        Applies only to critique and synthesis, outside the bounded runtime profile, and
+        only with a positive context window and chars-per-token ratio; otherwise the
+        built-in table stays in force. Draft chunking is not affected.
+        """
+
+        if phase not in _CONFIGURED_BUDGET_PHASES:
+            return None
+        if self._config.runtime_profile == RuntimeProfile.BOUNDED:
+            return None
+        raw = self._config.provider_budgets.get(provider_name)
+        if not isinstance(raw, Mapping):
+            return None
+
+        def number(key: str, default: float | None = None) -> float | None:
+            value = raw.get(key, default)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            number = float(value)
+            # YAML .nan / .inf would pass every comparison or break int().
+            return number if math.isfinite(number) else None
+
+        window = number("context_window_tokens")
+        chars_per_token = number("chars_per_token")
+        overhead = number("cli_overhead_tokens", 0)
+        cap = number("practical_cap_tokens", _DEFAULT_PRACTICAL_CAP_TOKENS)
+        margin = number("safety_margin", _DEFAULT_BUDGET_SAFETY_MARGIN)
+        if (
+            window is None
+            or window <= 0
+            or chars_per_token is None
+            or chars_per_token <= 0
+            or overhead is None
+            or overhead < 0
+            or cap is None
+            or cap <= 0
+            or margin is None
+            or not 0 <= margin < 1
+        ):
+            return None
+        defaults = {
+            "critique": self._config.max_critique_tokens,
+            "synthesis": self._config.max_synthesis_tokens,
+        }
+        reserve = self._phase_max_tokens(defaults[phase], phase=phase)
+        available = (window - reserve - overhead) * (1 - margin)
+        return {
+            "safe_input_tokens": max(int(min(cap, available)), 1),
+            "chars_per_token": chars_per_token,
+            "context_window_tokens": int(window),
+            "output_reserve_tokens": reserve,
+            "cli_overhead_tokens": int(overhead),
+            "practical_cap_tokens": int(cap),
+            "safety_margin": margin,
+            "context_window_source": str(raw.get("context_window_source") or "unspecified"),
+            "chars_per_token_source": str(raw.get("chars_per_token_source") or "unspecified"),
+        }
+
+    def _estimate_tokens_for_provider(
+        self, provider_name: str, *parts: str, phase: str | None = None
+    ) -> tuple[int, str, float]:
+        """Estimate input tokens using a provider-aware padded heuristic.
+
+        A seat with a configured critique/synthesis budget is estimated with its own
+        measured chars-per-token ratio in those phases.
+        """
+
+        configured = self._configured_budget(provider_name, phase)
+        if configured is not None:
+            total_chars = sum(len(part) for part in parts)
+            ratio = configured["chars_per_token"]
+            method = f"chars_div_{str(ratio).rstrip('0').rstrip('.')}_configured"
+            if total_chars <= 0:
+                return 0, method, 1.0
+            return max(math.ceil(total_chars / ratio), 1), method, 1.0
         budget = self._provider_budget(provider_name)
         total_chars = sum(len(part) for part in parts)
         if total_chars <= 0:
@@ -3033,32 +3457,107 @@ class Orchestrator:
         method = f"chars_div_{str(divisor).rstrip('0').rstrip('.')}_padded"
         return estimate, method, padding
 
-    def _phase_budget_status(
-        self, provider_name: str, phase: str, system_prompt: str, user_prompt: str
-    ) -> dict[str, Any]:
-        """Compute provider-aware prompt budget status for a phase."""
+    def _compiled_native_schema(
+        self, provider_name: str, adapter: ProviderAdapter, request: GenerateRequest
+    ) -> Mapping[str, Any] | None:
+        """The structured-output schema an adapter receives natively, after compilation.
+
+        Compilation may rewrite the schema for a provider (OpenRouter drops ``$schema`` and
+        numeric constraints), so an estimate of what is sent counts this one.
+        """
+
+        if request.structured_output is None:
+            return None
+        model = request.model or adapter.resolve_model(request.model)
+        if isinstance(model, str):
+            request = request.model_copy(update={"model": model})
+        compiled = compile_request_for_provider(
+            provider_name,
+            request,
+            seat_reasoning=_seat_reasoning_of(adapter),
+            seat_reasoning_off=_seat_reasoning_off_of(adapter),
+        ).request
+        if compiled.structured_output is None:
+            return None
+        return compiled.structured_output.json_schema
+
+    def _estimate_input_tokens(
+        self,
+        provider_name: str,
+        texts: Sequence[str],
+        *,
+        structured_schema: Mapping[str, Any] | None = None,
+        phase: str | None = None,
+    ) -> tuple[int, str, float]:
+        """Estimate a request's input tokens: its text plus a native structured-output schema.
+
+        The one estimate both the phase budget gate and each provider attempt use, so a
+        schema sent through ``structured_output`` (not in the prompt) is counted alike.
+        """
+
+        parts = list(texts)
+        if structured_schema is not None:
+            parts.append(json.dumps(dict(structured_schema), ensure_ascii=False))
+        return self._estimate_tokens_for_provider(provider_name, *parts, phase=phase)
+
+    def _phase_envelope(self, provider_name: str, phase: str) -> dict[str, Any]:
+        """The input-token envelope a provider gets for a phase, and where it comes from."""
 
         budget = self._provider_budget(provider_name)
         phase_timeout = self._provider_request_timeout_seconds(phase, provider_name=provider_name)
         queue_headroom = float(budget["queue_wait_headroom_seconds"][phase])
+        configured = self._configured_budget(provider_name, phase)
+        if configured is not None:
+            # A configured ceiling already reserves output and CLI overhead; the phase
+            # timeout is reported, not used to shrink it (owner, 2026-12-02).
+            safe_envelope = configured["safe_input_tokens"]
+            return {
+                "safe_envelope_tokens": safe_envelope,
+                "effective_envelope_tokens": safe_envelope,
+                "phase_timeout_seconds": phase_timeout,
+                "queue_wait_headroom_seconds": queue_headroom,
+                "budget_source": f"config:{provider_name}",
+                "configured_budget": {
+                    key: value for key, value in configured.items() if key != "safe_input_tokens"
+                },
+            }
         safe_envelope = int(budget["safe_input_tokens"][phase])
         timeout_factor = max(
             min((phase_timeout - queue_headroom) / max(phase_timeout, 1.0), 1.0), 0.55
         )
-        effective_envelope = max(int(safe_envelope * timeout_factor), 1)
-        estimated_tokens, estimate_method, _padding = self._estimate_tokens_for_provider(
-            provider_name, system_prompt, user_prompt
+        return {
+            "safe_envelope_tokens": safe_envelope,
+            "effective_envelope_tokens": max(int(safe_envelope * timeout_factor), 1),
+            "phase_timeout_seconds": phase_timeout,
+            "queue_wait_headroom_seconds": queue_headroom,
+            "budget_source": f"table:{budget['budget_source']}",
+        }
+
+    def _phase_budget_status(
+        self,
+        provider_name: str,
+        phase: str,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        structured_schema: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Compute provider-aware prompt budget status for a phase."""
+
+        envelope = self._phase_envelope(provider_name, phase)
+        estimated_tokens, estimate_method, _padding = self._estimate_input_tokens(
+            provider_name,
+            (system_prompt, user_prompt),
+            structured_schema=structured_schema,
+            phase=phase,
         )
         return {
             "provider": provider_name,
             "phase": phase,
             "estimate_method": estimate_method,
             "estimated_input_tokens": estimated_tokens,
-            "safe_envelope_tokens": safe_envelope,
-            "effective_envelope_tokens": effective_envelope,
-            "phase_timeout_seconds": phase_timeout,
-            "queue_wait_headroom_seconds": queue_headroom,
-            "over_budget": estimated_tokens > effective_envelope,
+            **envelope,
+            "over_budget": estimated_tokens > envelope["effective_envelope_tokens"],
         }
 
     def _compact_text(self, content: str, limit: int | None) -> str:
@@ -3094,6 +3593,159 @@ class Orchestrator:
             return [profiles[0], *({**profile, "omit_schema": 1} for profile in profiles)]
         return profiles
 
+    def _failover_over_budget(
+        self, *, seat: str, provider_name: str, phase: str | None, request: GenerateRequest
+    ) -> str | None:
+        """Check a critique/synthesis failover hop's compiled request against its budget.
+
+        Returns None when it fits. Otherwise records ``failover_over_budget`` and a
+        warning and returns the reason: the caller skips the hop before it is recorded
+        or dispatched and tries the chain's next untried hop.
+        """
+
+        if phase not in _CONFIGURED_BUDGET_PHASES:
+            return None
+        estimated, method, _padding = self._estimate_input_tokens(
+            provider_name,
+            _request_text_parts(request),
+            structured_schema=(
+                request.structured_output.json_schema
+                if request.structured_output is not None
+                else None
+            ),
+            phase=phase,
+        )
+        envelope = self._phase_envelope(provider_name, phase)
+        if estimated <= envelope["effective_envelope_tokens"]:
+            return None
+        message = (
+            f"{seat} {phase} failover to {provider_name} skipped: the request "
+            f"({estimated} estimated tokens) exceeds that route's budget "
+            f"({envelope['effective_envelope_tokens']})"
+        )
+        if self._execution_plan is not None:
+            self._execution_plan.setdefault("failover_over_budget", []).append(
+                {
+                    "seat": seat,
+                    "provider": provider_name,
+                    "phase": phase,
+                    "estimated_input_tokens": estimated,
+                    "estimate_method": method,
+                    "effective_envelope_tokens": envelope["effective_envelope_tokens"],
+                    "budget_source": envelope["budget_source"],
+                }
+            )
+            self._execution_plan.setdefault("warnings", []).append(message)
+        return message
+
+    def _chars_per_estimated_token(self, provider_name: str, phase: str) -> float:
+        """How many prompt characters one estimated token stands for in this phase."""
+
+        configured = self._configured_budget(provider_name, phase)
+        if configured is not None:
+            return float(configured["chars_per_token"])
+        budget = self._provider_budget(provider_name)
+        return float(budget["estimator_divisor"]) / float(budget["estimator_padding"])
+
+    def _unabridged_or_fitted(
+        self,
+        *,
+        provider_name: str,
+        phase: str,
+        system_prompt: str,
+        unabridged: str,
+        unabridged_profile: Mapping[str, int | None],
+        structured_schema: Mapping[str, Any] | None,
+        fit_texts: Mapping[str, str] | None,
+        fit_builder: Callable[[Mapping[str, str]], str] | None,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Send the unabridged prompt if it fits, else fit the texts into what is left.
+
+        Returns None when neither fits, so the fixed profiles can be tried.
+        """
+
+        status = self._phase_budget_status(
+            provider_name, phase, system_prompt, unabridged, structured_schema=structured_schema
+        )
+        common = {"original_prompt_chars": len(unabridged), "submitted": False}
+        if not status["over_budget"]:
+            meta = {
+                **status,
+                **common,
+                "strategy": "unabridged",
+                "profile_index": None,
+                "profile": dict(unabridged_profile),
+                "compacted": False,
+                "evidence_compacted": False,
+                "delivered_prompt_chars": len(unabridged),
+            }
+            self._pending_prompt_decisions[(phase, provider_name)] = meta
+            return unabridged, meta
+        if not fit_texts or fit_builder is None:
+            return None
+
+        # The characters this phase may send, less the part that is not fitted: system
+        # message, native schema, and the prompt around the fitted texts.
+        envelope = int(status["effective_envelope_tokens"])
+        per_token = self._chars_per_estimated_token(provider_name, phase)
+        schema_chars = (
+            len(json.dumps(dict(structured_schema), ensure_ascii=False))
+            if structured_schema is not None
+            else 0
+        )
+        around_chars = len(unabridged) - sum(len(text.strip()) for text in fit_texts.values())
+        available = int(envelope * per_token) - len(system_prompt) - schema_chars - around_chars
+        for _attempt in range(3):
+            if available <= 0:
+                return None
+            fitted, report = _fit_texts(fit_texts, available)
+            # A share too small to carry a usable excerpt would leave the phase without
+            # evidence (synthesis refuses empty drafts): leave this case to the fixed
+            # profiles. The share decides, not the result: lossless JSON compaction may
+            # legitimately come out far shorter than its share.
+            if any(
+                entry.get("share_chars", _FIT_MIN_TEXT_CHARS) < _FIT_MIN_TEXT_CHARS
+                for entry in report
+            ):
+                return None
+            prompt = fit_builder(fitted)
+            fitted_status = self._phase_budget_status(
+                provider_name, phase, system_prompt, prompt, structured_schema=structured_schema
+            )
+            if not fitted_status["over_budget"]:
+                break
+            over_chars = int((fitted_status["estimated_input_tokens"] - envelope) * per_token)
+            available -= max(over_chars + 1, available // 20)
+        else:
+            return None
+
+        meta = {
+            **fitted_status,
+            **common,
+            "strategy": "fitted",
+            "profile_index": None,
+            "profile": {"available_chars": available},
+            "fit_report": report,
+            "compacted": True,
+            "evidence_compacted": True,
+            "delivered_prompt_chars": len(prompt),
+        }
+        self._pending_prompt_decisions[(phase, provider_name)] = meta
+        self._record_phase_prompt_compaction(phase, provider_name, meta)
+        if self._execution_plan is not None:
+            shortened = [entry for entry in report if entry["strategy"] != "unabridged"]
+            detail = ", ".join(
+                f"{entry['provider']} {entry['original_chars']} -> {entry['delivered_chars']} "
+                f"chars ({entry['strategy']})"
+                for entry in shortened
+            )
+            self._execution_plan.setdefault("warnings", []).append(
+                f"{provider_name} {phase}: {len(shortened)} of {len(report)} texts were shortened "
+                f"to fit the budget ({detail}); the others were sent whole. Omissions are "
+                "pipeline limitations, not defects in the source or provider output."
+            )
+        return prompt, meta
+
     def _select_prompt_profile(
         self,
         *,
@@ -3101,30 +3753,56 @@ class Orchestrator:
         phase: str,
         system_prompt: str,
         prompt_builder: Callable[[Mapping[str, int | None]], str],
+        structured_schema: Mapping[str, Any] | None = None,
+        fit_texts: Mapping[str, str] | None = None,
+        fit_builder: Callable[[Mapping[str, str]], str] | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Pick the least aggressive prompt profile that fits the phase budget."""
+        """Pick the least aggressive prompt that fits the phase budget.
+
+        Outside the bounded runtime profile the unabridged prompt is tried first. If it
+        does not fit, ``fit_texts`` (the drafts, and in synthesis the critique) are fitted
+        into the characters left after the phase's fixed part, and ``fit_builder``
+        renders them. Only when that fails too do the fixed compaction profiles run.
+        """
+
+        unabridged_profile: dict[str, int | None] = {
+            "draft_limit": None,
+            "excerpt_limit": 2**31 - 1,
+            "max_sources": None,
+            "max_findings": None,
+            "critique_limit": None,
+        }
+        unabridged = prompt_builder(unabridged_profile)
+        if self._config.runtime_profile != RuntimeProfile.BOUNDED:
+            chosen = self._unabridged_or_fitted(
+                provider_name=provider_name,
+                phase=phase,
+                system_prompt=system_prompt,
+                unabridged=unabridged,
+                unabridged_profile=unabridged_profile,
+                structured_schema=structured_schema,
+                fit_texts=fit_texts,
+                fit_builder=fit_builder,
+            )
+            if chosen is not None:
+                return chosen
 
         profiles = self._prompt_profile_candidates(phase)
         selected_prompt = ""
         selected_meta: dict[str, Any] = {}
-        unabridged = prompt_builder(
-            {
-                "draft_limit": None,
-                "excerpt_limit": 2**31 - 1,
-                "max_sources": None,
-                "max_findings": None,
-                "critique_limit": None,
-            }
-        )
-
         for index, profile in enumerate(profiles):
             candidate_prompt = prompt_builder(profile)
             budget_status = self._phase_budget_status(
-                provider_name, phase, system_prompt, candidate_prompt
+                provider_name,
+                phase,
+                system_prompt,
+                candidate_prompt,
+                structured_schema=structured_schema,
             )
             selected_prompt = candidate_prompt
             selected_meta = {
                 **budget_status,
+                "strategy": "legacy_profile",
                 "profile_index": index,
                 "profile": dict(profile),
                 "compacted": candidate_prompt != unabridged,
@@ -3638,6 +4316,11 @@ class Orchestrator:
             rendered.append(f"... {omitted_findings} chunk finding(s) omitted for budget.")
         return "\n\n".join(rendered)
 
+    def _has_chunk_handoffs(self) -> bool:
+        """Whether chunked review findings stand in for some drafts in later prompts."""
+
+        return any(handoff.get("findings") for handoff in self._draft_handoffs.values())
+
     def _compose_draft_blocks(
         self,
         drafts: Mapping[str, str],
@@ -3680,8 +4363,16 @@ class Orchestrator:
         *,
         critique: str = "",
         use_raw_drafts: bool = False,
+        fit_report: Sequence[Mapping[str, Any]] | None = None,
     ) -> int:
         """Count only evidence retained by the selected downstream prompt profile."""
+        if fit_report is not None:
+            # Fitted drafts (and critique) are counted as delivered; context is whole.
+            return (
+                len(self._context_source(self._phase_context_override))
+                + sum(int(entry.get("delivered_chars", 0)) for entry in fit_report)
+                + len(self._build_collected_evidence_block())
+            )
         _, draft_chars = self._compose_draft_blocks(
             drafts,
             use_raw_drafts=use_raw_drafts,
@@ -3777,6 +4468,7 @@ class Orchestrator:
         max_tokens: int | None,
         timeout_seconds: float | None,
         structured_output: bool = False,
+        structured_schema: Mapping[str, Any] | None = None,
         attempt: int | None = None,
         raw_source_chars: int | None = None,
         evidence_pack_chars: int | None = None,
@@ -3788,8 +4480,11 @@ class Orchestrator:
 
         metrics = self._execution_plan.setdefault("phase_prompt_metrics", {})
         entries = metrics.setdefault(phase, [])
-        estimate, estimate_method, _padding = self._estimate_tokens_for_provider(
-            provider_name, system_prompt, user_prompt
+        estimate, estimate_method, _padding = self._estimate_input_tokens(
+            provider_name,
+            (system_prompt, user_prompt),
+            structured_schema=structured_schema,
+            phase=phase,
         )
         entries.append(
             {

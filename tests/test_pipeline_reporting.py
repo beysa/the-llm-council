@@ -175,20 +175,25 @@ def test_slice_span_excludes_whitespace_removed_at_cutoff(multiple_sections):
     assert f"<quoted_evidence>\n{text[start:end]}\n... [excerpt truncated]" in rendered
 
 
-def test_first_prompt_profile_reports_compaction():
+def test_a_prompt_that_fits_is_not_cut_by_the_first_profile():
+    # Until 2026-12-02 the first fixed profile cut this 2,700-char draft to 1,800 chars
+    # although the whole prompt fit; the unabridged prompt is now tried first. The fixed
+    # first profile still applies under the bounded runtime profile
+    # (tests/test_fit_and_budget.py).
     orch, _ = runner()
     orch._execution_plan = {}
     draft = "synthetic finding " * 150
-    _, decision = orch._select_prompt_profile(
+    prompt, decision = orch._select_prompt_profile(
         provider_name="openai",
         phase="critique",
         system_prompt="Review drafts",
         prompt_builder=lambda profile: orch._compact_text(draft, profile.get("draft_limit")),
     )
-    assert decision["profile_index"] == 0
-    assert decision["compacted"] is True
-    assert decision["original_prompt_chars"] > decision["delivered_prompt_chars"]
-    assert orch._execution_plan["phase_prompt_compaction"]["critique"]
+    assert decision["strategy"] == "unabridged"
+    assert decision["compacted"] is False
+    assert decision["original_prompt_chars"] == decision["delivered_prompt_chars"]
+    assert prompt == draft.strip()
+    assert "phase_prompt_compaction" not in orch._execution_plan
 
 
 @pytest.mark.asyncio

@@ -192,6 +192,13 @@ class CouncilConfig(BaseModel):
             "recommended subagent and mode."
         ),
     )
+    provider_budgets: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description=(
+            "Per-seat critique/synthesis input budgets keyed by provider name, from the "
+            "providers[].budget blocks in config.yaml. Never passed to adapters."
+        ),
+    )
     provider_configs: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
         description=(

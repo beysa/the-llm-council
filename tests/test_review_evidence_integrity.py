@@ -149,8 +149,8 @@ async def test_synthesis_never_calls_provider_when_no_evidence_profile_fits(monk
     monkeypatch.setattr(
         orch,
         "_phase_budget_status",
-        lambda *args: {
-            **original(*args),
+        lambda *args, **kwargs: {
+            **original(*args, **kwargs),
             "over_budget": True,
         },
     )

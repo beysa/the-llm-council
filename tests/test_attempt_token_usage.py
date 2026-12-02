@@ -127,15 +127,63 @@ def test_estimate_text_follows_adapter_input_precedence():
     assert _request_text_parts(GenerateRequest(prompt="only prompt")) == ["only prompt"]
 
 
-def test_estimate_text_counts_a_native_structured_output_schema():
+def test_one_helper_counts_a_native_structured_output_schema():
+    orch, _ = make_orchestrator()
     schema = {"type": "object", "properties": {"verdict": {"type": "string"}}}
     request = GenerateRequest(
         messages=[Message(role="user", content="task")],
         structured_output=StructuredOutputConfig(json_schema=schema),
     )
-    parts = _request_text_parts(request)
-    assert parts[0] == "task"
-    assert json.loads(parts[1]) == schema
+    # The text parts stay text; the schema is counted once, by the shared helper.
+    assert _request_text_parts(request) == ["task"]
+    with_schema = orch._estimate_input_tokens("codex", ["task"], structured_schema=schema)
+    expected = orch._estimate_tokens_for_provider("codex", "task", json.dumps(schema))
+    assert with_schema == expected
+
+
+def test_budget_gate_and_attempt_estimate_agree_on_a_native_schema():
+    orch, _ = make_orchestrator()
+    schema = {"type": "object", "properties": {f"field_{i}": {"type": "string"} for i in range(50)}}
+    system, user = "system prompt", "u" * 3000
+
+    gate = orch._phase_budget_status("codex", "synthesis", system, user, structured_schema=schema)
+    no_schema = orch._phase_budget_status("codex", "synthesis", system, user)
+    attempt_estimate, _, _ = orch._estimate_input_tokens(
+        "codex",
+        _request_text_parts(
+            GenerateRequest(
+                messages=[
+                    Message(role="system", content=system),
+                    Message(role="user", content=user),
+                ]
+            )
+        ),
+        structured_schema=schema,
+    )
+
+    assert gate["estimated_input_tokens"] == attempt_estimate
+    assert gate["estimated_input_tokens"] > no_schema["estimated_input_tokens"] + 300
+
+
+def test_profile_selection_passes_the_native_schema_to_the_gate():
+    orch, _ = make_orchestrator()
+    schema = {"type": "object", "properties": {f"field_{i}": {"type": "string"} for i in range(50)}}
+
+    _, with_schema = orch._select_prompt_profile(
+        provider_name="codex",
+        phase="synthesis",
+        system_prompt="system",
+        prompt_builder=lambda profile: "user prompt",
+        structured_schema=schema,
+    )
+    _, without = orch._select_prompt_profile(
+        provider_name="codex",
+        phase="synthesis",
+        system_prompt="system",
+        prompt_builder=lambda profile: "user prompt",
+    )
+
+    assert with_schema["estimated_input_tokens"] > without["estimated_input_tokens"] + 300
 
 
 @pytest.mark.asyncio
@@ -157,6 +205,51 @@ async def test_schema_raises_the_recorded_estimate():
 
     plain, with_schema = orch._execution_plan["provider_attempts"]
     assert with_schema["estimated_input_tokens"] > plain["estimated_input_tokens"] + 300
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seat", ["synthetic", "openai/gpt-6.2-astra"])
+async def test_synthesis_gate_metrics_and_attempt_count_the_same_native_schema(seat):
+    # The OpenRouter seat compiles the schema (drops $schema and numeric bounds) before
+    # dispatch: gate, metrics and attempt must all count the compiled schema.
+    orch, adapter = make_orchestrator()
+    schema = {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+            **{f"field_{i}": {"type": "string"} for i in range(50)},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 100},
+        },
+    }
+    adapter.supports = AsyncMock(side_effect=lambda capability: capability == "structured_output")
+    adapter.generate = AsyncMock(return_value=GenerateResponse(text='{"field_0":"ok"}'))
+
+    def prepare(subagent):
+        orch._subagent_config = {}
+        orch._schema = schema
+        orch._schema_name = "custom"
+        orch._providers = {seat: adapter}
+        orch._provider_names = [seat]
+        orch._execution_plan = {
+            "selected_providers": [seat],
+            "required_phases": ["draft", "critique", "synthesis"],
+        }
+
+    orch._prepare_run = prepare
+    orch._ensure_usable_providers = AsyncMock()
+    orch._run_parallel_drafts = AsyncMock(return_value={seat: '{"field_0":"draft"}'})
+    orch._run_critique = AsyncMock(return_value="Synthetic critique")
+
+    result = await orch.run("synthetic", "synthetic")
+
+    gate = orch._pending_prompt_decisions[("synthesis", seat)]
+    metrics = result.execution_plan["phase_prompt_metrics"]["synthesis"][0]
+    attempt = next(
+        a for a in result.execution_plan["provider_attempts"] if a["phase"] == "synthesis"
+    )
+    assert metrics["structured_output"] is True
+    assert gate["estimated_input_tokens"] == metrics["estimated_input_tokens"]
+    assert attempt["estimated_input_tokens"] == metrics["estimated_input_tokens"]
 
 
 def test_usage_without_integer_counts_is_unreported():

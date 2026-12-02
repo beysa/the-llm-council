@@ -403,6 +403,37 @@ def _load_provider_configs() -> dict[str, dict[str, Any]]:
     return result
 
 
+def _load_provider_budgets() -> dict[str, dict[str, Any]]:
+    """Extract per-seat critique/synthesis input budgets from config.
+
+    Reads the optional ``budget`` block of each ``providers`` entry. It is kept apart
+    from the constructor kwargs: no adapter accepts it::
+
+        providers:
+          - name: codex
+            default_model: gpt-6-astra
+            budget:
+              context_window_tokens: 272000
+              context_window_source: ~/.codex/models_cache.json
+              chars_per_token: 3.31
+              cli_overhead_tokens: 4000
+              practical_cap_tokens: 60000
+    """
+    config = _load_config()
+    providers_list = config.get("providers", [])
+    if not isinstance(providers_list, list):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for entry in providers_list:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        budget = entry.get("budget")
+        if isinstance(name, str) and name and isinstance(budget, dict):
+            result[name] = dict(budget)
+    return result
+
+
 def _load_fallback_providers() -> dict[str, str]:
     """Extract the last-resort failover map from config.
 
@@ -1427,6 +1458,7 @@ def run(
             output_schema=custom_schema,
             follow_router=route,
             provider_configs=_load_provider_configs(),
+            provider_budgets=_load_provider_budgets(),
             fallback_providers=_load_fallback_providers(),
             providers_by_subagent={} if providers else _providers_by_subagent(config_defaults),
         )
@@ -2127,6 +2159,7 @@ def _build_eval_base_config(
         runtime_profile=runtime_profile,
         reasoning_profile=reasoning_profile,
         provider_configs=_load_provider_configs(),
+        provider_budgets=_load_provider_budgets(),
         fallback_providers=_load_fallback_providers(),
         providers_by_subagent=providers_by_subagent or {},
     )
