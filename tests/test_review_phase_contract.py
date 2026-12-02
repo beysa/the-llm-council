@@ -7,7 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from llm_council.engine.orchestrator import Orchestrator, OrchestratorConfig
+from llm_council.engine.orchestrator import (
+    _DENSE_ANSWER_RULES,
+    Orchestrator,
+    OrchestratorConfig,
+)
 from llm_council.providers.base import (
     DoctorResult,
     GenerateResponse,
@@ -209,7 +213,8 @@ async def test_nonreview_security_and_custom_keep_existing_phase_contracts(runti
     await orch._run_critique({"openrouter": "Draft evidence"})
     await orch._run_synthesis({"openrouter": "Draft evidence"}, "Critique")
     assert provider.requests[0].messages[0].content == (
-        "You are an adversarial reviewer. Identify errors, gaps, contradictions, and schema violations. Provide concrete fixes."
+        "You are an adversarial reviewer. Identify errors, gaps, contradictions, and schema violations. Provide concrete fixes. "
+        + _DENSE_ANSWER_RULES
     )
     assert ("Schema (JSON):" in provider.requests[0].messages[1].content) is (runtime == "default")
     assert all("Prepared coverage metadata" not in r.messages[1].content for r in provider.requests)
@@ -221,6 +226,8 @@ async def test_nonreview_security_and_custom_keep_existing_phase_contracts(runti
             " position AND record every dissenting seat in the `dissent`"
             " field, quoting what it concluded."
         )
+    # Item C (2026-12-02): the answer-discipline rules close every critique/synthesis prompt.
+    expected_synthesis_system += " " + _DENSE_ANSWER_RULES
     assert all(r.messages[0].content == expected_synthesis_system for r in provider.requests[1:])
 
 

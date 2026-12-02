@@ -424,6 +424,30 @@ _FIT_SKELETON_LINE_CHARS = 240
 # The smallest share worth fitting a shortened text into; below it the fixed profiles
 # take over.
 _FIT_MIN_TEXT_CHARS = 200
+# Answer discipline for critique and synthesis (owner + Hermes, 2026-12-02): decision
+# first, evidence-backed points that can change it next, each point once. Weight uses
+# the schemas' own words (blocking_issues, critical/high/medium/low); no new labels.
+# It asks for no numeric confidence and leaves every schema field as it is.
+_DENSE_ANSWER_RULES = (
+    "Answer discipline: put the decision or verdict and the strongest evidence-backed "
+    "objections first, and the supporting reasoning and background after them. Lead with "
+    "the points that the supplied evidence supports and that could change the decision; "
+    "any minor point comes after them, briefly. Weigh each point with the schemas' own "
+    "terms (a blocking issue; severity critical, high, medium or low) and invent no other "
+    "labels. Order lists of findings, issues, risks and objections most decision-relevant "
+    "first; keep steps, procedures, attack chains and other sequences in their own order. "
+    "Do not repeat a point in prose and add no filler, but still fill every field the "
+    "output schema requires and keep each summary it asks for. Where the output format "
+    "provides for dissent, keep a separate entry for each dissenting seat, even when their "
+    "objections coincide."
+)
+# The light form for drafts: no weighting rule, so a subagent's own prompt and schema
+# fields keep deciding what a draft contains.
+_DENSE_DRAFT_RULES = (
+    "Lead with your conclusion and your strongest evidence-backed findings, and give the "
+    "supporting detail after them. Do not repeat a point in prose, but still fill every "
+    "field your output format requires."
+)
 # JSON draft keys kept first, in this order, when a structured draft must shrink.
 _FIT_PRIORITY_KEYS = (
     "verdict",
@@ -1005,6 +1029,7 @@ class Orchestrator:
         self._schema_source: str | None = None
         self._resolved_mode: str | None = None
         self._system_prompt: str = ""
+        self._system_prompt_configured = False
         self._reasoning: ReasoningConfig | None = None
         self._capability_plan: CapabilityPlan | None = None
         self._evidence_bundle: EvidenceBundle | None = None
@@ -1591,6 +1616,7 @@ class Orchestrator:
                 "Keep Council selection, truncation, and delivery limits in Pipeline limitations. "
                 "Do not produce final review JSON. " + self._review_evidence_boundary()
             )
+        system_prompt += " " + _DENSE_ANSWER_RULES
         last_error: Exception | None = None
         skipped_over_budget = False
 
@@ -1726,6 +1752,7 @@ class Orchestrator:
                         "change is recommended on the available evidence; do not invent a fix. "
                         + self._review_evidence_boundary()
                     )
+                system_prompt += " " + _DENSE_ANSWER_RULES
                 supports_structured_output = (
                     bool(schema)
                     and await adapter.supports("structured_output")
@@ -2523,8 +2550,12 @@ class Orchestrator:
             requested_budget_class=self._config.budget_class,
             requested_capabilities=self._config.required_capabilities,
         )
-        self._system_prompt = get_effective_system_prompt(
-            self._subagent_config, self._resolved_mode
+        subagent_prompt = get_effective_system_prompt(self._subagent_config, self._resolved_mode)
+        self._system_prompt_configured = bool(subagent_prompt.strip())
+        self._system_prompt = (
+            f"{subagent_prompt.rstrip()}\n\n{_DENSE_DRAFT_RULES}"
+            if subagent_prompt.strip()
+            else _DENSE_DRAFT_RULES
         )
         if self._config.model_pack:
             self._resolved_model_pack = self._config.model_pack
@@ -2564,7 +2595,7 @@ class Orchestrator:
             "providers": list(self._provider_names),
             "selected_providers": list(self._provider_names),
             "required_phases": ["draft", "critique", "synthesis"],
-            "system_prompt_configured": bool(self._system_prompt.strip()),
+            "system_prompt_configured": self._system_prompt_configured,
             "temperature_override": self._config.temperature,
             "max_tokens_override": self._config.max_tokens,
             "runtime_profile": self._config.runtime_profile.value,
