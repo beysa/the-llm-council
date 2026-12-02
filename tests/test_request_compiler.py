@@ -117,13 +117,24 @@ class TestRequestCompiler:
             assert metadata["cli_version_requirement"] == "capability_based"
             assert "requires_cli_version" not in metadata
 
-    def test_codex_explicit_off_is_not_conflated_with_uncontrolled_default(self):
+    @pytest.mark.parametrize(
+        "reasoning", [ReasoningConfig(enabled=False), ReasoningConfig(enabled=False, effort="none")]
+    )
+    def test_codex_explicit_off_is_not_conflated_with_uncontrolled_default(self, reasoning):
         off = compile_request_for_provider(
-            "codex", GenerateRequest(prompt="test", reasoning=ReasoningConfig(enabled=False))
+            "codex", GenerateRequest(prompt="test", reasoning=reasoning)
         )
         absent = compile_request_for_provider("codex", GenerateRequest(prompt="test"))
-        assert off.request.reasoning == ReasoningConfig(enabled=False)
-        assert off.to_dict()["reasoning_control"]["effort"] == "none"
+        # Codex lists no `none` effort, so off runs the seat at high (owner, 2026-12-02).
+        assert off.request.reasoning == ReasoningConfig(enabled=True, effort="high")
+        assert off.to_dict()["reasoning_control"]["effort"] == "high"
+        assert any(
+            item.option == "reasoning"
+            and item.action == "transformed"
+            and "off" in item.detail
+            and "high" in item.detail
+            for item in off.decisions
+        )
         assert absent.request.reasoning is None
         assert absent.to_dict()["reasoning_control"] == {"status": "uncontrolled"}
 

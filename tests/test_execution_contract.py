@@ -12,7 +12,7 @@ import pytest
 from llm_council.engine.degradation import DegradationPolicy
 from llm_council.engine.orchestrator import CouncilResult, Orchestrator, OrchestratorConfig
 from llm_council.protocol.types import ReasoningProfile
-from llm_council.providers.base import GenerateRequest, GenerateResponse
+from llm_council.providers.base import GenerateRequest, GenerateResponse, ReasoningConfig
 from llm_council.providers.compiler import compile_request_for_provider
 from llm_council.providers.registry import ProviderRegistry
 from llm_council.storage.artifacts import ArtifactStore
@@ -545,7 +545,9 @@ async def test_repeated_cancellation_keeps_original_cleanup_deadline(
     [
         (ReasoningProfile.DEFAULT, "high"),
         (ReasoningProfile.LIGHT, "low"),
-        (ReasoningProfile.OFF, "none"),
+        # Codex lists no `none` effort, so off runs it at high (owner, 2026-12-02); the
+        # claude case is checked separately below.
+        (ReasoningProfile.OFF, "high"),
     ],
 )
 @pytest.mark.parametrize("provider,model", [("codex", "gpt-5.4"), ("claude", "claude-opus-5")])
@@ -579,8 +581,7 @@ def test_reasoning_profile_reaches_provider_compilation(
     else:
         assert control["status"] == "requested"
         assert control["effort"] == effort
-        assert compiled.request.reasoning is not None
-        assert compiled.request.reasoning.enabled is (profile != ReasoningProfile.OFF)
+        assert compiled.request.reasoning == ReasoningConfig(enabled=True, effort=effort)
 
 
 def engine(mock_registry: ProviderRegistry, **kwargs: Any) -> Orchestrator:

@@ -494,11 +494,19 @@ def _compile_cli_reasoning(
 
     effort = reasoning.effort
     if identity == "codex" and not reasoning.enabled and effort in (None, "none"):
-        effort = "none"
+        # Codex lists no `none` effort for any model (0.160.1 catalog) and its adapter refuses
+        # an effort the catalog does not list, so off failed the seat; the owner chose to run
+        # it at high instead (2026-12-02).
+        decide(
+            "reasoning",
+            "transformed",
+            "reasoning off is sent to Codex as effort high (owner, 2026-12-02): Codex lists "
+            "no none effort, so an off request would fail the seat",
+        )
+        reasoning = ReasoningConfig(enabled=True, effort="high")
+        effort = "high"
     supported = (
-        identity == "codex"
-        and effort in {"high", "low", "none"}
-        and (reasoning.enabled or effort == "none")
+        identity == "codex" and effort in {"high", "low", "none"} and reasoning.enabled
     ) or (
         identity == "claude"
         and request.model == "claude-opus-5"

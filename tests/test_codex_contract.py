@@ -847,6 +847,24 @@ async def test_reasoning_maps_only_proven_effort(isolated_env, monkeypatch, reas
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reasoning", [ReasoningConfig(enabled=False), ReasoningConfig(enabled=False, effort="none")]
+)
+async def test_off_runs_the_codex_seat_at_high(isolated_env, monkeypatch, reasoning):
+    # The catalog lists no `none` effort, as Codex 0.160.1 lists none for any model; a
+    # compiled off request still generates, at high (owner, 2026-12-02).
+    calls = stub_cli(monkeypatch, version="0.160.1")
+    compiled = compile_request_for_provider(
+        "codex", GenerateRequest(prompt="test", model="gpt-5.4", reasoning=reasoning)
+    )
+    result = await CodexCLIProvider(cli_path="synthetic").generate(compiled.request)
+    assert result.text == "FINAL"
+    assert 'model_reasoning_effort="high"' in calls[-1]["args"]
+    assert result.raw["reasoning"] == {"effort": "high", "status": "mapped"}
+    assert result.raw["reasoning_effort_source"] == "request"
+
+
+@pytest.mark.asyncio
 async def test_unverified_version_rejected_before_generation(isolated_env, monkeypatch):
     calls = stub_cli(monkeypatch, version="0.1.0")
     with pytest.raises(RuntimeError, match="unsupported.*version|unverified.*version"):
@@ -1738,10 +1756,8 @@ def test_native_codex_serialization(tmp_path, monkeypatch, effort, through_adapt
                 assert compiled.request.reasoning.budget_tokens is None
                 assert compiled.request.reasoning.thinking_level is None
             if effort == "none":
-                with pytest.raises(ValueError, match="unsupported reasoning effort none"):
-                    asyncio.run(provider.generate(compiled.request))
-                assert not captured
-                return
+                # Off runs the seat at high: Codex lists no `none` effort (owner, 2026-12-02).
+                assert compiled.request.reasoning == ReasoningConfig(enabled=True, effort="high")
             with pytest.raises(RuntimeError, match="synthetic capture complete"):
                 asyncio.run(provider.generate(compiled.request))
         else:
@@ -1794,7 +1810,8 @@ def test_native_codex_serialization(tmp_path, monkeypatch, effort, through_adapt
     assert "DEVELOPER_SENTINEL" in developer_text
     assert prompt in user_text
     if effort is not None:
-        assert request.get("reasoning", {}).get("effort") == effort
+        sent = "high" if through_adapter and effort == "none" else effort
+        assert request.get("reasoning", {}).get("effort") == sent
     print(
         json.dumps(
             {
