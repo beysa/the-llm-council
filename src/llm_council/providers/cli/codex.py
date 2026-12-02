@@ -1540,10 +1540,16 @@ class CodexCLIProvider(ProviderAdapter):
                 },
             )
         except (ValueError, RuntimeError) as exc:
-            raise type(exc)(
+            message = (
                 f"{self._cli_path!r} ({identity['cli_version'] or version}): "
                 f"{self._redact(str(exc), runtime.diagnostics_env())}"
-            ) from exc
+            )
+            try:
+                rewrapped = type(exc)(message)
+            except TypeError:
+                # Unicode errors (and other subclasses) take more than one constructor argument.
+                rewrapped = (ValueError if isinstance(exc, ValueError) else RuntimeError)(message)
+            raise rewrapped from exc
         finally:
             self._release_home(cli_home)
 

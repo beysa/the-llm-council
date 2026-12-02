@@ -775,6 +775,64 @@ async def test_instruction_and_prompt_files_keep_exact_newlines(isolated_env, mo
 @pytest.mark.parametrize(
     "messages",
     [
+        [Message(role="user", content="a\ud800b")],
+        [Message(role="system", content="a\ud800b"), Message(role="user", content="q")],
+    ],
+    ids=["prompt", "system"],
+)
+async def test_unencodable_request_text_raises_redacted_value_error(
+    isolated_env, monkeypatch, messages
+):
+    # UnicodeEncodeError cannot be rebuilt from one message; the rewrap must not become TypeError.
+    calls = stub_cli(monkeypatch)
+    provider = CodexCLIProvider(cli_path="synthetic")
+    with pytest.raises(ValueError, match="surrogates not allowed") as raised:
+        await provider.generate(GenerateRequest(prompt="IGNORED", messages=messages))
+    assert type(raised.value) is ValueError
+    assert str(raised.value).startswith(f"{provider._cli_path!r} (")
+    assert isinstance(raised.value.__cause__, UnicodeEncodeError)
+    assert not any("exec" in call["args"] for call in calls)
+
+
+@pytest.mark.asyncio
+async def test_undecodable_final_output_raises_redacted_value_error(isolated_env, monkeypatch):
+    stub_cli(
+        monkeypatch,
+        code=(
+            "open('../last-message.txt', 'wb').write(b'\\xff'); "
+            f"print({FINAL + DONE!r}, end='', flush=True)"
+        ),
+    )
+    provider = CodexCLIProvider(cli_path="synthetic")
+    with pytest.raises(ValueError, match="can't decode") as raised:
+        await provider.generate(GenerateRequest(prompt="test"))
+    assert type(raised.value) is ValueError
+    assert str(raised.value).startswith(f"{provider._cli_path!r} (")
+    assert isinstance(raised.value.__cause__, UnicodeDecodeError)
+
+
+class _TwoPartRuntimeError(RuntimeError):
+    def __init__(self, detail, code):
+        super().__init__(f"{detail} ({code})")
+
+
+@pytest.mark.asyncio
+async def test_rewrap_keeps_runtime_family_and_redacts_multi_argument_errors(
+    isolated_env, monkeypatch
+):
+    stub_cli(monkeypatch)
+    failure = _TwoPartRuntimeError("catalog stalled with dummy-unit-codex-key", 7)
+    monkeypatch.setattr(CodexCLIProvider, "_generation_catalog", AsyncMock(side_effect=failure))
+    with pytest.raises(RuntimeError, match=r"catalog stalled with \[REDACTED\] \(7\)") as raised:
+        await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
+    assert type(raised.value) is RuntimeError
+    assert raised.value.__cause__ is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "messages",
+    [
         [Message(role="user", content="question"), Message(role="assistant", content="answer")],
         [Message(role="user", content="question"), Message(role="tool", content="result")],
         [Message(role="user", content="question"), Message(role="system", content="late rule")],
