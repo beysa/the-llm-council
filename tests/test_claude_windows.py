@@ -24,6 +24,7 @@ from llm_council.providers.base import GenerateRequest, Message, ReasoningConfig
 from llm_council.providers.cli import _compatibility
 from llm_council.providers.cli import claude_code as claude_module
 from llm_council.providers.cli.claude_code import ClaudeCodeCLIProvider
+from llm_council.providers.cli.codex import CodexCLIProvider
 
 
 class TestTheOfficialBaseUrlIsNotAGateway:
@@ -310,6 +311,88 @@ def test_a_shim_whose_executable_is_gone_names_none(tmp_path: Path) -> None:
     path, target = _npm_layout(tmp_path)
     target.unlink()
     assert _compatibility.npm_shim_target(str(path)) is None
+
+
+@pytest.mark.parametrize(
+    "spelling", ["drive-qualified", "drive-relative", "rooted", "forward-slashes"]
+)
+def test_a_shim_target_npm_would_not_write_names_no_executable(
+    tmp_path: Path, spelling: str
+) -> None:
+    """cmd.exe runs "%dp0%\\<target>": a drive or a rooted part cannot leave %dp0%.
+
+    There cmd.exe fails (a drive) or stays under %dp0% (a rooted part), but os.path.join
+    lets either replace the shim's directory, so the resolver would name an executable
+    the batch file never runs. npm writes backslashes only.
+    """
+    elsewhere = tmp_path / "elsewhere" / "claude.exe"
+    elsewhere.parent.mkdir()
+    elsewhere.write_bytes(b"")
+    target = {
+        "drive-qualified": elsewhere.as_posix(),
+        "drive-relative": (os.path.splitdrive(tmp_path)[0] or "C:") + "..\\elsewhere\\claude.exe",
+        "rooted": os.path.splitdrive(elsewhere.as_posix())[1],
+        "forward-slashes": "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+    }[spelling]
+    shim = NPM_SHIM.replace("node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe", target)
+    path, _ = _npm_layout(tmp_path / "npm", shim)
+    assert _compatibility.npm_shim_target(str(path)) is None
+
+
+def _cli_named(directory: Path, command: str) -> Path:
+    path = directory / (command + (".cmd" if sys.platform == "win32" else ""))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize(
+    "provider_class,command",
+    [(ClaudeCodeCLIProvider, "claude"), (CodexCLIProvider, "codex")],
+    ids=["claude", "codex"],
+)
+@pytest.mark.parametrize("cli_path", [None, "command", "file-name"])
+def test_a_cli_in_the_callers_directory_is_not_selected_over_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_class: type[ClaudeCodeCLIProvider] | type[CodexCLIProvider],
+    command: str,
+    cli_path: str | None,
+) -> None:
+    """Windows' which() tries the current directory before PATH.
+
+    Python 3.12+ skips it only when NoDefaultCurrentDirectoryInExePath is set (Claude Code
+    exports it; a plain terminal does not), older versions never do. A codex.cmd in the
+    repository Council runs from would be run instead of the installed CLI.
+    """
+    installed = _cli_named(tmp_path / "bin", command)
+    _cli_named(tmp_path / "repo", command)
+    monkeypatch.setenv("PATH", str(installed.parent))
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(tmp_path / "repo")
+    selected = {None: None, "command": command, "file-name": installed.name}[cli_path]
+    provider = provider_class(cli_path=selected)
+    assert provider._cli_path is not None
+    assert os.path.samefile(provider._cli_path, installed)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="an empty PATH entry is the cwd on POSIX")
+@pytest.mark.parametrize("path", ["trailing-separator", "unset"])
+def test_a_cli_only_in_the_callers_directory_is_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    _cli_named(tmp_path / "repo", "codex")
+    (tmp_path / "bin").mkdir()
+    if path == "unset":  # which() then searches os.defpath, which lists "."
+        monkeypatch.delenv("PATH")
+    else:  # Windows PATHs often end so; which() reads the empty entry as "."
+        monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep)
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(tmp_path / "repo")
+    assert _compatibility.selected_cli_path(None, "codex") is None
 
 
 def _request(system: str = "ROLE\n\nRULES") -> GenerateRequest:
