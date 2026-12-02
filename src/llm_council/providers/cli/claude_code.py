@@ -115,19 +115,25 @@ def _normalize_usage(raw_usage: Any) -> dict[str, int] | None:
     if not isinstance(raw_usage, dict):
         return None
     try:
-        # Every input token: uncached, written to the prompt cache, or read from it.
-        input_tokens = sum(
-            int(raw_usage.get(key, 0) or 0)
-            for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-        )
+        uncached_tokens = int(raw_usage.get("input_tokens", 0) or 0)
+        cache_creation_tokens = int(raw_usage.get("cache_creation_input_tokens", 0) or 0)
+        cache_read_tokens = int(raw_usage.get("cache_read_input_tokens", 0) or 0)
         output_tokens = int(raw_usage.get("output_tokens", 0) or 0)
     except (TypeError, ValueError, OverflowError) as exc:
         raise RuntimeError("Claude Code invalid terminal usage") from exc
-    return {
+    # Every input token: uncached, written to the prompt cache, or read from it.
+    input_tokens = uncached_tokens + cache_creation_tokens + cache_read_tokens
+    usage = {
         "prompt_tokens": input_tokens,
         "completion_tokens": output_tokens,
         "total_tokens": input_tokens + output_tokens,
     }
+    # The cache split, as the Anthropic API adapter reports it.
+    if cache_read_tokens:
+        usage["cache_read_tokens"] = cache_read_tokens
+    if cache_creation_tokens:
+        usage["cache_creation_tokens"] = cache_creation_tokens
+    return usage
 
 
 # Claude Code (2.1.319) saves `{}` to remote-settings.json when its settings endpoint

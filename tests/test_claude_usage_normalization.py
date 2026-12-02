@@ -6,8 +6,11 @@ uncached Council prompt arrives almost entirely as cache creation: measured on
 2026-12-02, a 616-token request reported ``input_tokens: 2``.
 """
 
+from unittest.mock import MagicMock, patch
+
 import pytest
 
+from llm_council.engine.orchestrator import Orchestrator, OrchestratorConfig
 from llm_council.providers.cli.claude_code import _normalize_usage
 
 
@@ -20,7 +23,43 @@ def test_prompt_tokens_include_cache_creation_and_cache_read():
             "output_tokens": 4,
         }
     )
-    assert usage == {"prompt_tokens": 6421, "completion_tokens": 4, "total_tokens": 6425}
+    assert usage == {
+        "prompt_tokens": 6421,
+        "completion_tokens": 4,
+        "total_tokens": 6425,
+        "cache_read_tokens": 6073,
+        "cache_creation_tokens": 346,
+    }
+
+
+def test_zero_cache_counts_add_no_cache_keys():
+    usage = _normalize_usage(
+        {
+            "input_tokens": 5,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 1,
+        }
+    )
+    assert usage == {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+
+
+def test_claude_cli_cache_counts_reach_the_run_cache_record():
+    with patch("llm_council.engine.orchestrator.get_registry", return_value=MagicMock()):
+        orch = Orchestrator(
+            [],
+            OrchestratorConfig(
+                enable_artifacts=False,
+                enable_health_check=False,
+                enable_graceful_degradation=False,
+            ),
+        )
+    orch._execution_plan = {}
+    usage = _normalize_usage(
+        {"input_tokens": 2, "cache_creation_input_tokens": 614, "output_tokens": 4}
+    )
+    orch._record_usage("claude", usage)
+    assert orch._execution_plan["cache_usage"]["claude"] == {"cache_creation_tokens": 614}
 
 
 def test_first_uncached_prompt_counts_its_cache_creation():
