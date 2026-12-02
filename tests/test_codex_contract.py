@@ -212,7 +212,8 @@ def stub_cli(
             kwargs["stdin"].seek(0)
             for value in args:
                 if value.startswith("model_instructions_file="):
-                    record["instructions"] = Path(json.loads(value.split("=", 1)[1])).read_text()
+                    path = Path(json.loads(value.split("=", 1)[1]))
+                    record["instructions"] = path.read_bytes().decode()
                 if value.startswith("model_catalog_json="):
                     record["catalog"] = json.loads(
                         Path(json.loads(value.split("=", 1)[1])).read_text()
@@ -753,6 +754,21 @@ async def test_system_channel_and_large_unicode_precedence(isolated_env, monkeyp
     assert call.get("instructions") == 'RULE "one"\nnext\n\nRULE two'
     assert call["stdin"] == text + "\n\nlast"
     assert not any(text in arg for arg in call["args"])
+
+
+@pytest.mark.asyncio
+async def test_instruction_and_prompt_files_keep_exact_newlines(isolated_env, monkeypatch):
+    """Codex reads both files as bytes: no CRLF translation on Windows, none removed."""
+    calls = stub_cli(monkeypatch)
+    system = 'SYSTEM "one"\nSYSTEM ş\r\nSYSTEM\rend\n'
+    user = "USER one\nUSER ğ\r\nUSER\rend\n"
+    await CodexCLIProvider(cli_path="synthetic").generate(
+        GenerateRequest(
+            messages=[Message(role="system", content=system), Message(role="user", content=user)]
+        )
+    )
+    assert calls[-1]["instructions"] == system
+    assert calls[-1]["stdin"] == user
 
 
 @pytest.mark.asyncio

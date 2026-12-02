@@ -1280,7 +1280,7 @@ class CodexCLIProvider(ProviderAdapter):
         # Preserve model identity, wire format and reasoning; remove only native tools.
         selected["apply_patch_tool_type"] = None
         path = root / "models.json"
-        path.write_text(json.dumps(catalog), encoding="utf-8")
+        path.write_text(json.dumps(catalog), encoding="utf-8", newline="")
         return str(path)
 
     def _validate_generation_flags(self) -> None:
@@ -1477,9 +1477,10 @@ class CodexCLIProvider(ProviderAdapter):
                         _prepare_schema_for_codex(dict(request.structured_output.json_schema))
                     ),
                     encoding="utf-8",
+                    newline="",
                 )
             stdin_path = root / "prompt.txt"
-            stdin_path.write_text(prompt, encoding="utf-8")
+            stdin_path.write_text(prompt, encoding="utf-8", newline="")
             cmd = self._build_command(
                 model=model,
                 output_last_message_path=str(output_path),
@@ -1493,7 +1494,7 @@ class CodexCLIProvider(ProviderAdapter):
             cmd.extend(["-c", f"model_catalog_json={json.dumps(catalog_path)}"])
             if instructions:
                 instruction_path = root / "instructions.txt"
-                instruction_path.write_text(instructions, encoding="utf-8")
+                instruction_path.write_text(instructions, encoding="utf-8", newline="")
                 cmd.extend(["-c", f"model_instructions_file={json.dumps(str(instruction_path))}"])
             if effort is not None:
                 cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
