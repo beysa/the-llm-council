@@ -76,15 +76,17 @@ builds do not need a Council release when those controls remain available.
 Missing controls fail explicitly; Council never drops isolation flags to proceed.
 Help advertises syntax, not authentication, isolation semantics or generation
 success. Existing policy checks and strict terminal-response validation remain.
-Codex's allowlist is unchanged: **0.149.1, 0.153.3 and 0.160.1**. Unknown Codex
+Codex's allowlist is **0.149.1, 0.153.3, 0.160.1 and 0.173.0**. Unknown Codex
 versions still fail explicitly. Report the chosen path/version from diagnostics,
 not an assumed shell binary; do not edit package constants to bypass a check.
 See the invocation contract for native versus synthetic verification boundaries.
-The Codex default is `gpt-6.1-sol`, which the tested 0.160.1 catalog lists and
-the contained native checks used. A Codex version whose bundled catalog lacks
+The Codex default is `gpt-6.1-sol`, which the tested 0.160.1 and 0.173.0 catalogs
+list. A Codex version whose bundled catalog lacks
 the selected model fails explicitly: select a supported one through `--models`
 or provider configuration. Exact
-0.160.1 tool controls preserve authentication, selected model and reasoning effort.
+0.160.1 and 0.173.0 tool controls preserve authentication, selected model and
+reasoning effort. With every tool removed, 0.173.0 itself sends the system prompt
+twice (a session item and a per-turn copy), so the Codex seat pays for it twice.
 This is not support for every model or future CLI release.
 
 This release also includes a mode-aware execution path with runtime profiles,

@@ -29,9 +29,10 @@ Use an explicit installed executable and CWD, wait for the existing process,
 then read its full result file even on nonzero exit. Inspect `execution_status`,
 provider errors, degradation and actual request-compilation metadata. Native
 CLI compatibility and effort support are versioned; see the release notes.
-Exact Codex 0.160.1 is admitted, not future versions or every model. Its tested
-catalog omits the unchanged `gpt-5.4` default; explicitly select a supported model
-through `--models` or provider configuration. Version-specific tool controls
+Exact Codex 0.160.1 and 0.173.0 are admitted, not future versions or every model. Their tested
+catalogs list the `gpt-6.1-sol` default; a catalog that lacks the selected model fails
+explicitly, so select a supported one through `--models` or provider configuration.
+Version-specific tool controls
 preserve authentication, selected model and reasoning effort.
 No caller should source host secrets to bypass its credential policy.
 

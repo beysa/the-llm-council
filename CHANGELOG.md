@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Codex CLI 0.173.0 is admitted next to 0.149.1, 0.153.3 and 0.160.1. Its catalog
+  controls are the 0.160.1 ones (tool mode, multi-agent version, `features.goals`),
+  plus the experimental tool set that `gpt-6.2-sol` and `gpt-6.2-astra` list
+  (`request_user_input_async`, `send_message_to_user_async`, `clock`,
+  `literature_search_query`, `multi_agent_v2_in_code_mode`). The adapter clears that
+  set; any other set still fails closed. 0.160.1 does not gain the new set.
+- With every tool removed, 0.173.0 sends no `additional_tools` item and carries the
+  system prompt twice, as a session item and a per-turn copy. Codex does this itself;
+  the Codex seat pays the system-prompt tokens twice on 0.173.0.
+- Native checks: the 34 contained cases passed on 0.173.0 with `gpt-6-astra` and with
+  `gpt-6.2-astra`, and on 0.160.1 with `gpt-6-astra`, on Windows. There, a scratch
+  pytest plugin stood in for the macOS-only pieces: a loopback proxy that refuses and
+  logs every non-loopback request instead of the OS loopback sandbox, `taskkill` for
+  `os.killpg`, Git's `openssl`, Node's zstd decoder, and LF text files. Two broken
+  controls (no `features.goals=false`, no `tool_mode="direct"`) failed those cases on
+  0.173.0 by leaking `get_goal` and the code-mode `exec` tool.
+
 ### Fixed
 - `council config --set` no longer writes expanded `${VAR}` secrets to disk, drops
   comments, or replaces an unparseable config with the single key being set. It now

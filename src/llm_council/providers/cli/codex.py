@@ -56,7 +56,30 @@ DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_FLAGS = "--sandbox read-only --skip-git-repo-check"
 # The compiler imports this tested baseline; runtime metadata reports the observed version.
 _VERIFIED_VERSION = "codex-cli 0.149.1"
-_VERIFIED_VERSIONS = (_VERIFIED_VERSION, "codex-cli 0.153.3", "codex-cli 0.160.1")
+_VERIFIED_VERSIONS = (
+    _VERIFIED_VERSION,
+    "codex-cli 0.153.3",
+    "codex-cli 0.160.1",
+    "codex-cli 0.173.0",
+)
+# From 0.160.1 the bundled catalog's model-level tool controls override feature flags, and
+# the `goals` feature adds a tool. Per release, the exact experimental tool sets its catalog
+# was seen to list; the adapter clears them, and any other set fails closed.
+_MODEL_TOOL_CONTROLS: dict[str, tuple[list[str], ...]] = {
+    "codex-cli 0.160.1": ([], ["send_user_message_async", "clock"]),
+    "codex-cli 0.173.0": (
+        [],
+        ["send_user_message_async", "clock"],
+        # gpt-6.2-sol and gpt-6.2-astra in the 0.173.0 catalog.
+        [
+            "request_user_input_async",
+            "send_message_to_user_async",
+            "clock",
+            "literature_search_query",
+            "multi_agent_v2_in_code_mode",
+        ],
+    ),
+}
 _CLEANUP_SECONDS = 1.0
 
 # An isolated CODEX_HOME (and --ignore-user-config) drops the user's config.toml, so a
@@ -1223,15 +1246,14 @@ class CodexCLIProvider(ProviderAdapter):
         if model not in slugs:
             raise ValueError(f"Codex unsupported model in bundled catalog: {model}")
         selected = models[slugs.index(model)]
-        if version == "codex-cli 0.160.1":
+        if version in _MODEL_TOOL_CONTROLS:
             if (
-                selected.get("experimental_supported_tools")
-                not in ([], ["send_user_message_async", "clock"])
+                selected.get("experimental_supported_tools") not in _MODEL_TOOL_CONTROLS[version]
                 or selected.get("tool_mode") not in (None, "direct", "code_mode_only")
                 or selected.get("multi_agent_version") not in (None, "disabled", "v2")
             ):
                 raise ValueError("Codex unsupported model catalog tool shape")
-            # These model-level controls override feature flags in exactly 0.160.1.
+            # These model-level controls override feature flags in exactly these releases.
             selected["experimental_supported_tools"] = []
             if selected.get("tool_mode") is not None:
                 selected["tool_mode"] = "direct"
@@ -1466,7 +1488,7 @@ class CodexCLIProvider(ProviderAdapter):
             cmd.extend(["--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config"])
             cmd.extend(_config_args(runtime.config))
             cmd.extend(_config_args(_GENERATION_CONFIG))
-            if version == "codex-cli 0.160.1":
+            if version in _MODEL_TOOL_CONTROLS:
                 cmd.extend(["-c", "features.goals=false"])
             cmd.extend(["-c", f"model_catalog_json={json.dumps(catalog_path)}"])
             if instructions:

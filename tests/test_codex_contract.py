@@ -74,6 +74,22 @@ def _native_codex_binary(monkeypatch):
 def _native_request_channels(request):
     if "tools" in request:
         return request["tools"], request["instructions"]
+    if request["input"][0]["type"] != "additional_tools":
+        # Exact 0.173.0 with no tool available: no tools item at all, and the instructions
+        # arrive twice, as a session item and then a per-turn copy.
+        assert not any(item.get("type") == "additional_tools" for item in request["input"])
+        copies = request["input"][:2]
+        for copy in copies:
+            assert copy["type"] == "message", copy
+            assert copy["role"] == "developer", copy
+            metadata = copy["internal_chat_message_metadata_passthrough"]
+            assert metadata["content_item_kinds"] == ["model.base_instructions"], copy
+            assert len(copy["content"]) == 1, copy
+            assert copy["content"][0]["type"] == "input_text", copy
+        session, turn = (copy["internal_chat_message_metadata_passthrough"] for copy in copies)
+        assert "turn_id" not in session and "turn_id" in turn, copies
+        assert copies[0]["content"] == copies[1]["content"], copies
+        return [], copies[0]["content"][0]["text"]
     # The exact 0.160.1 Responses Lite contract moves both channels into input.
     tools, instructions = request["input"][:2]
     assert tools["type"] == "additional_tools"
@@ -235,11 +251,11 @@ async def test_generation_only_catalog_preserves_identity(isolated_env, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", ["0.149.1", "0.153.3", "0.160.1"])
+@pytest.mark.parametrize("version", ["0.149.1", "0.153.3", "0.160.1", "0.173.0"])
 async def test_goal_tool_control_is_exact_version_only(isolated_env, monkeypatch, version):
     calls = stub_cli(monkeypatch, version=version)
     await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
-    assert ("features.goals=false" in calls[-1]["args"]) is (version == "0.160.1")
+    assert ("features.goals=false" in calls[-1]["args"]) is (version in ("0.160.1", "0.173.0"))
 
 
 @pytest.mark.asyncio
@@ -293,6 +309,91 @@ async def test_01601_unknown_tool_controls_fail_closed(isolated_env, monkeypatch
     monkeypatch.setattr(codex_module, "_VERIFIED_VERSIONS", ("codex-cli 0.160.1",))
     catalog = json.loads(json.dumps(CATALOG))
     catalog["models"][0][field] = value
+    calls = stub_cli(monkeypatch, version="0.160.1", catalog=catalog)
+    with pytest.raises(ValueError, match="catalog tool shape"):
+        await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
+    assert not any("exec" in call["args"] for call in calls)
+
+
+# The experimental tool set gpt-6.2-sol and gpt-6.2-astra list in the 0.173.0 catalog.
+TOOLS_01730_GPT62 = [
+    "request_user_input_async",
+    "send_message_to_user_async",
+    "clock",
+    "literature_search_query",
+    "multi_agent_v2_in_code_mode",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "slug,tools",
+    [
+        ("gpt-6.2-astra", TOOLS_01730_GPT62),
+        ("gpt-6-astra", ["send_user_message_async", "clock"]),
+        ("gpt-5.6-sol", []),
+    ],
+)
+async def test_01730_catalog_removes_only_verified_tool_controls(
+    isolated_env, monkeypatch, slug, tools
+):
+    catalog = json.loads(json.dumps(CATALOG))
+    catalog["models"][0].update(
+        {
+            "slug": slug,
+            "experimental_supported_tools": tools,
+            "tool_mode": "code_mode_only",
+            "multi_agent_version": "v2",
+            "use_responses_lite": True,
+        }
+    )
+    catalog["models"].append(CATALOG["models"][0])
+    calls = stub_cli(monkeypatch, version="0.173.0", catalog=catalog)
+    result = await CodexCLIProvider(cli_path="synthetic").generate(
+        GenerateRequest(
+            prompt="test", model=slug, reasoning=ReasoningConfig(enabled=True, effort="high")
+        )
+    )
+    expected = json.loads(json.dumps(catalog))
+    expected["models"][0].update(
+        {
+            "apply_patch_tool_type": None,
+            "experimental_supported_tools": [],
+            "tool_mode": "direct",
+            "multi_agent_version": "disabled",
+        }
+    )
+    assert calls[-1]["catalog"] == expected
+    assert "features.goals=false" in calls[-1]["args"]
+    assert result.raw["native_identity"]["cli_version"] == "codex-cli 0.173.0"
+    assert result.raw["reasoning"] == {"status": "mapped", "effort": "high"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("experimental_supported_tools", ["unverified_tool"]),
+        ("experimental_supported_tools", TOOLS_01730_GPT62[:-1]),
+        ("experimental_supported_tools", [*TOOLS_01730_GPT62, "unverified_tool"]),
+        ("experimental_supported_tools", list(reversed(TOOLS_01730_GPT62))),
+        ("tool_mode", "unverified_mode"),
+        ("multi_agent_version", "unverified_version"),
+    ],
+)
+async def test_01730_unknown_tool_controls_fail_closed(isolated_env, monkeypatch, field, value):
+    catalog = json.loads(json.dumps(CATALOG))
+    catalog["models"][0][field] = value
+    calls = stub_cli(monkeypatch, version="0.173.0", catalog=catalog)
+    with pytest.raises(ValueError, match="catalog tool shape"):
+        await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
+    assert not any("exec" in call["args"] for call in calls)
+
+
+@pytest.mark.asyncio
+async def test_01601_does_not_gain_the_01730_tool_set(isolated_env, monkeypatch):
+    catalog = json.loads(json.dumps(CATALOG))
+    catalog["models"][0]["experimental_supported_tools"] = TOOLS_01730_GPT62
     calls = stub_cli(monkeypatch, version="0.160.1", catalog=catalog)
     with pytest.raises(ValueError, match="catalog tool shape"):
         await CodexCLIProvider(cli_path="synthetic").generate(GenerateRequest(prompt="test"))
@@ -873,7 +974,7 @@ async def test_unverified_version_rejected_before_generation(isolated_env, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", ["0.149.1", "0.153.3", "0.160.1"])
+@pytest.mark.parametrize("version", ["0.149.1", "0.153.3", "0.160.1", "0.173.0"])
 async def test_verified_release_reports_observed_codex_version(isolated_env, monkeypatch, version):
     calls = stub_cli(monkeypatch, version=version)
     result = await CodexCLIProvider(cli_path="/synthetic/codex").generate(
@@ -944,7 +1045,7 @@ async def test_codex_selected_relative_symlink_is_absolute_before_changing_cwd(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", ["0.149.1", "0.153.3", "0.160.1"])
+@pytest.mark.parametrize("version", ["0.149.1", "0.153.3", "0.160.1", "0.173.0"])
 async def test_codex_doctor_reports_existing_verified_identity_without_extra_probe(
     isolated_env, monkeypatch, version
 ):
@@ -972,6 +1073,10 @@ async def test_codex_doctor_reports_existing_verified_identity_without_extra_pro
         "0.160.0",
         "0.160.2",
         "0.160.1-beta",
+        "0.172.0",
+        "0.173.1",
+        "0.174.0",
+        "0.173.0-alpha.1",
         "1.149.1",
         "0.149.2-beta",
     ],
@@ -1652,7 +1757,12 @@ def test_native_codex_serialization(tmp_path, monkeypatch, effort, through_adapt
         timeout=5,
         check=True,
     ).stdout.strip()
-    assert version in ("codex-cli 0.149.1", "codex-cli 0.153.3", "codex-cli 0.160.1"), version
+    assert version in (
+        "codex-cli 0.149.1",
+        "codex-cli 0.153.3",
+        "codex-cli 0.160.1",
+        "codex-cli 0.173.0",
+    ), version
     captured = []
 
     class Capture(BaseHTTPRequestHandler):
@@ -1898,7 +2008,8 @@ def test_native_adapter_tools_cannot_execute_and_auth_route_is_preserved(
         check=True,
         timeout=5,
     ).stdout.strip()
-    tls_bootstrap = version == "codex-cli 0.160.1"
+    tls_bootstrap = version in ("codex-cli 0.160.1", "codex-cli 0.173.0")
+    models_route = f"/backend-api/codex/models?client_version={version.removeprefix('codex-cli ')}"
     tls, certificate = _loopback_tls_context(tmp_path) if tls_bootstrap else (None, None)
     bundled_catalog = (
         subprocess.run(
@@ -1971,7 +2082,7 @@ def test_native_adapter_tools_cannot_execute_and_auth_route_is_preserved(
 
         def do_GET(self):
             discovery.append(self.path)
-            if tls_bootstrap and self.path == "/backend-api/codex/models?client_version=0.160.1":
+            if tls_bootstrap and self.path == models_route:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(bundled_catalog)))
@@ -2253,7 +2364,7 @@ def test_native_adapter_tools_cannot_execute_and_auth_route_is_preserved(
                 "/backend-api/codex/analytics-events/events",
                 "/backend-api/wham/settings/user",
                 "/backend-api/plugins/featured?platform=codex",
-                "/backend-api/codex/models?client_version=0.160.1",
+                models_route,
             }, discovery
             assert "/synthetic-refresh-must-not-be-used" not in discovery
             if selected_chatgpt:
